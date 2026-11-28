@@ -14994,7 +14994,11 @@ async function ofGmailSend(env, mime) {
 }
 __name(ofGmailSend, "ofGmailSend");
 __name2(ofGmailSend, "ofGmailSend");
-var OF_TR_LANG = { sk: "s\u0142owacki", cs: "czeski" };
+var OF_TR_LANG = { sk: "s\u0142owacki", cs: "czeski", en: "angielski", fr: "francuski", de: "niemiecki" };
+var OF_TR_CLIENT = { sk: "ze S\u0142owacji", cs: "z Czech", en: "angloj\u0119zycznego", fr: "francuskoj\u0119zycznego (np. z Luksemburga, Francji, Belgii)", de: "niemieckoj\u0119zycznego (np. z Niemiec, Austrii, Luksemburga)" };
+var OF_TR_NOTH = { sk: "\u201Eterapia\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D", cs: "\u201Eterapie\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D", en: "\u201Etherapy\u201D, \u201Etherapeutic\u201D, \u201Etherapist\u201D", fr: "\u201Eth\xE9rapie\u201D, \u201Eth\xE9rapeutique\u201D, \u201Eth\xE9rapeute\u201D", de: "\u201ETherapie\u201D, \u201Etherapeutisch\u201D, \u201ETherapeut\u201D" };
+var OF_TR_ALT = { sk: "\u201Etr\xE9ning\u201D, \u201Ekurz\u201D, \u201E\u0161pecialista\u201D", cs: "\u201Etr\xE9nink\u201D, \u201Ekurz\u201D, \u201Especialista\u201D", en: "\u201Etraining\u201D, \u201Ecourse\u201D, \u201Etrainer\u201D", fr: "\u201Eentra\xEEnement\u201D, \u201Ecours\u201D, \u201Eformateur\u201D", de: "\u201ETraining\u201D, \u201EKurs\u201D, \u201ETrainer\u201D" };
+var OF_TR_POL = { sk: "(forma \u201EVy\u201D, np. \u201EV\xE1\u017Een\xE1 pani \u2026\u201D, \u201EV\xE1\u017Een\xFD p\xE1n \u2026\u201D)", cs: "(forma \u201EVy\u201D, np. \u201EV\xE1\u017Een\xE1 pan\xED \u2026\u201D, \u201EV\xE1\u017Een\xFD pane \u2026\u201D)", en: "(np. \u201EDear Mrs \u2026\u201D, \u201EDear Mr \u2026\u201D)", fr: "(forma \u201Evous\u201D, np. \u201EMadame \u2026\u201D, \u201EMonsieur \u2026\u201D)", de: "(forma \u201ESie\u201D, np. \u201ESehr geehrte Frau \u2026\u201D, \u201ESehr geehrter Herr \u2026\u201D)" };
 async function ofTrKey(lang, t) {
   const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(lang + "" + t));
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -15014,10 +15018,11 @@ async function handleOfferTranslate(request, env) {
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
   if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
   const lang = String(b.lang || "");
-  if (!OF_TR_LANG[lang]) return json({ error: "J\u0119zyk: sk albo cs" }, 400);
+  if (!OF_TR_LANG[lang]) return json({ error: "J\u0119zyk: sk, cs, en, fr albo de" }, 400);
   const texts = (Array.isArray(b.texts) ? b.texts : []).slice(0, 40).map((x) => String(x == null ? "" : x).slice(0, 8e3));
+  const ins = b.ctx === "insurer";
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS offer_tr (h TEXT PRIMARY KEY, lang TEXT, src TEXT, out TEXT, at INTEGER)").run();
-  const keys = await Promise.all(texts.map((t) => ofTrKey(lang, t)));
+  const keys = await Promise.all(texts.map((t) => ofTrKey(ins ? lang + ":ins" : lang, t)));
   const out = new Array(texts.length).fill(null), todo = [];
   for (let i = 0; i < texts.length; i++) {
     if (!/\p{L}{2}/u.test(texts[i].replace(/<[^>]*>/g, ""))) {
@@ -15030,14 +15035,19 @@ async function handleOfferTranslate(request, env) {
   }
   if (todo.length) {
     const L = OF_TR_LANG[lang];
-    const sys = `Jeste\u015B zawodowym t\u0142umaczem z j\u0119zyka polskiego na ${L}. T\u0142umaczysz ofert\u0119 kursu, umow\u0119 rezerwacji terminu i maile szko\u0142y \u201ESzko\u0142a Nowej Mowy\u201D (metoda Nowa Mowa\xAE) dla klienta ze ${lang === "sk" ? "S\u0142owacji" : "Czech"}.
+    const sys = ins ? `Jeste\u015B zawodowym t\u0142umaczem medyczno-ubezpieczeniowym. T\u0142umaczysz na ${L} dokument dla ubezpieczyciela (program terapii j\u0105kania, ocena funkcjonalna, kosztorys) szko\u0142y \u201ENew Speech\xAE / Nowa Mowa\u201D. Tekst \u017Ar\xF3d\u0142owy jest po angielsku, czasem z fragmentami po polsku \u2014 wszystko t\u0142umacz na ${L}.
+Zasady:
+- Dostajesz tablic\u0119 JSON z fragmentami HTML. Zwr\xF3\u0107 WY\u0141\u0104CZNIE tablic\u0119 JSON z t\u0142umaczeniami: tyle samo element\xF3w, ta sama kolejno\u015B\u0107.
+- Zachowaj dok\u0142adnie wszystkie znaczniki HTML, atrybuty i style; t\u0142umacz tylko tekst widoczny dla czytelnika.
+- Nie zmieniaj kwot, walut, dat liczbowych, numer\xF3w kont, NIP/KRS, adres\xF3w, imion i nazwisk, nazw firm ani znaku \xAE. \u201ENew Speech\xAE\u201D, \u201ENowa Mowa\u201D i \u201EESBS\u201D zostaj\u0105 bez t\u0142umaczenia.
+- Zachowaj terminologi\u0119 terapeutyczn\u0105 (therapy, therapist, therapeutic) \u2014 w ${L} u\u017Cyj odpowiednich s\u0142\xF3w (np. \u201Eth\xE9rapie\u201D, \u201ETherapie\u201D). Styl: formalny, rzeczowy, jak w dokumentacji dla ubezpieczyciela.` : `Jeste\u015B zawodowym t\u0142umaczem z j\u0119zyka polskiego na ${L}. T\u0142umaczysz ofert\u0119 kursu, umow\u0119 rezerwacji terminu i maile szko\u0142y \u201ESzko\u0142a Nowej Mowy\u201D (metoda Nowa Mowa\xAE) dla klienta ${OF_TR_CLIENT[lang]}.
 Zasady:
 - Dostajesz tablic\u0119 JSON z fragmentami HTML. Zwr\xF3\u0107 WY\u0141\u0104CZNIE tablic\u0119 JSON z t\u0142umaczeniami: tyle samo element\xF3w, ta sama kolejno\u015B\u0107.
 - Zachowaj dok\u0142adnie wszystkie znaczniki HTML, atrybuty, style i adresy URL; t\u0142umacz tylko tekst widoczny dla czytelnika.
-- Nie zmieniaj kwot, walut (z\u0142), dat liczbowych, numer\xF3w kont, telefon\xF3w, e-maili, adres\xF3w, nazw firm (NEW SPEECH\xAE Sp. z o.o., Szko\u0142a Nowej Mowy) ani znaku \xAE. \u201ENowa Mowa\u201D jako nazwa metody zostaje bez t\u0142umaczenia.
-- Nazwy miesi\u0119cy i dni tygodnia przet\u0142umacz. Imiona i nazwiska zostaw, zwrot grzeczno\u015Bciowy dopasuj do j\u0119zyka (forma \u201EVy\u201D, np. ${lang === "sk" ? "\u201EV\xE1\u017Een\xE1 pani \u2026\u201D, \u201EV\xE1\u017Een\xFD p\xE1n \u2026\u201D" : "\u201EV\xE1\u017Een\xE1 pan\xED \u2026\u201D, \u201EV\xE1\u017Een\xFD pane \u2026\u201D"}).
+- Nie zmieniaj kwot, walut, dat liczbowych, numer\xF3w kont, telefon\xF3w, e-maili, adres\xF3w, nazw firm (NEW SPEECH\xAE Sp. z o.o., Szko\u0142a Nowej Mowy) ani znaku \xAE. \u201ENowa Mowa\u201D jako nazwa metody zostaje bez t\u0142umaczenia.
+- Nazwy miesi\u0119cy i dni tygodnia przet\u0142umacz. Imiona i nazwiska zostaw, zwrot grzeczno\u015Bciowy dopasuj do j\u0119zyka ${OF_TR_POL[lang]}.
 - Styl: naturalny, uprzejmy, poprawny ${L}. W umowie i regulaminie precyzyjny j\u0119zyk prawniczy.
-- Nigdy nie u\u017Cywaj s\u0142\xF3w ${lang === "sk" ? "\u201Eterapia\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D" : "\u201Eterapie\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D"} \u2014 zamiast nich \u201Etr\xE9ning\u201D, \u201Ekurz\u201D, \u201E\u0161pecialista\u201D/\u201Especialista\u201D.`;
+- Nigdy nie u\u017Cywaj s\u0142\xF3w ${OF_TR_NOTH[lang]} \u2014 zamiast nich ${OF_TR_ALT[lang]}.`;
     const parts = [];
     let cur = [], len = 0;
     for (const i of todo) {
