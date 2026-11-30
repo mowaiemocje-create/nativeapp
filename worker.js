@@ -6683,12 +6683,52 @@ var worker_default = {
           return json({ ok: true });
         }
       }
+      if (url.pathname === "/course-info" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        const sid = String(url.searchParams.get("student_id") || "");
+        if (!/^[0-9a-f-]{8,40}$/i.test(sid)) return json({ error: "Brak kursanta" }, 400);
+        try {
+          return json(await courseInfo(env, sid));
+        } catch (e) {
+          return json({ error: String(e.message || e) }, 500);
+        }
+      }
+      if ((url.pathname === "/admin/contracts/match" || url.pathname === "/admin/contracts/save") && request.method === "POST") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        const b = await request.json().catch(() => ({})), rows = Array.isArray(b.rows) ? b.rows.slice(0, 1e3) : [];
+        try {
+          return json(url.pathname.endsWith("/match") ? await contractsMatch(env, rows) : await contractsSave(env, rows, who.email));
+        } catch (e) {
+          return json({ error: String(e.message || e) }, 500);
+        }
+      }
+      if (url.pathname === "/admin/course-len" && request.method === "POST") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        const b = await request.json().catch(() => ({})), uid = String(b.uid || "").slice(0, 40), cr = String(b.created || "").slice(0, 10);
+        if (!uid || !/^\d{4}-\d{2}-\d{2}$/.test(cr)) return json({ error: "Brak kursu" }, 400);
+        await clTable(env);
+        const d = b.days === "" || b.days == null ? null : Math.round(Number(b.days));
+        const sy = String(b.sys || "").trim().toUpperCase().slice(0, 20);
+        if ((d == null || !isFinite(d)) && !b.kind && !b.note && !sy) {
+          await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          return json({ ok: true, deleted: true });
+        }
+        if (d != null && (!isFinite(d) || d < 0 || d > 60)) return json({ error: "Dni: 0\u201360" }, 400);
+        await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET days = excluded.days, kind = excluded.kind, note = excluded.note, sys = excluded.sys, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, d, String(b.kind || "").slice(0, 40), String(b.note || "").slice(0, 300), String(who.email || ""), Math.floor(Date.now() / 1e3), sy || null).run();
+        return json({ ok: true });
+      }
       if (url.pathname === "/admin/course-stats" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
         try {
-          return json(await courseStats(env));
+          return json(await courseStats(env, { trainer: url.searchParams.get("trainer"), country: url.searchParams.get("country") }));
         } catch (e) {
           return json({ ok: false, error: String(e && e.message || e) }, 500);
         }
@@ -14128,37 +14168,340 @@ function csQ(a) {
   return { n: v.length, p25: at(0.25), med: at(0.5), p75: at(0.75) };
 }
 __name(csQ, "csQ");
-function csGroupCourses(visits) {
-  const v = visits.filter((x) => x.date).sort((a, b) => (a.created || a.date).localeCompare(b.created || b.date));
-  const batches = [];
-  for (const x of v) {
-    const c = x.created || x.date, b = batches[batches.length - 1];
-    if (b && csDiff(b.created, c) <= 2) {
-      b.dates.push(x.date);
-    } else batches.push({ created: c, dates: [x.date] });
+var CS_SYS = ["BASIC", "U1", "U1K", "FIX", "K1", "K2", "FULL"];
+function csShift(d, k) {
+  return new Date(Date.parse(d + "T12:00:00Z") + k * 864e5).toISOString().slice(0, 10);
+}
+__name(csShift, "csShift");
+function csLabel(ar) {
+  const m = String(ar || "").match(/System mowy:\s*([A-Za-z0-9]+)/i);
+  return m ? m[1].toUpperCase() : "";
+}
+__name(csLabel, "csLabel");
+function csBuildCourses(periods, acc) {
+  const P = periods.filter((p) => p.date).map((p) => Object.assign({}, p)).sort((a, b2) => a.date.localeCompare(b2.date));
+  let prev = null;
+  P.forEach((p) => {
+    const f0 = prev || (acc && acc < p.date ? acc : p.created && p.created < p.date ? p.created : p.date);
+    p.from = f0;
+    p.to = csShift(p.date, -1);
+    if (p.to < p.from) p.to = p.from;
+    prev = p.date;
+    p.cats = p.cats || 0;
+    p.created = p.created || p.date;
+  });
+  const G = [];
+  for (const p of P) {
+    const g = G[G.length - 1];
+    const together = g && Math.abs(csDiff(g.created, p.created)) <= 2, during = g && csDiff(p.created, g.to) > 7, sameLab = g && p.label && g.label === p.label, clash = g && p.label && g.label && p.label !== g.label;
+    if (false) {
+      g.periods.push(p);
+      g.to = p.to;
+      g.cats = Math.max(g.cats, p.cats);
+      if (!g.label && p.label) g.label = p.label;
+    } else G.push({ created: p.created, from: p.from, to: p.to, cats: p.cats, label: p.label || "", periods: [p] });
   }
-  const courses = [];
-  for (const b of batches) {
-    const first = b.dates.slice().sort()[0], last = b.dates.slice().sort().pop(), cur = courses[courses.length - 1];
-    if (cur && csDiff(b.created, cur.end) > 7) {
-      cur.end = last > cur.end ? last : cur.end;
-      cur.visits += b.dates.length;
-      cur.extended = true;
+  if (!G.length) return [];
+  const b = G[0], merge = /* @__PURE__ */ __name((g) => {
+    b.periods.push(...g.periods);
+    b.to = g.to;
+    b.cats = Math.max(b.cats, g.cats);
+    if (!b.label && g.label) b.label = g.label;
+  }, "merge");
+  if (b.periods.length === 1 && b.cats < 5 && G[1] && (!G[1].label || G[1].label === "BASIC")) merge(G.splice(1, 1)[0]);
+  while (G[1] && G[1].label === "BASIC") merge(G.splice(1, 1)[0]);
+  const p0 = b.periods[0];
+  if (p0.cats < 5 && b.periods.length > 1) b.stay = { from: p0.from, to: p0.to, cats: p0.cats };
+  b.sys_rule = b.label || "BASIC";
+  b.sys_src = b.label ? "opis" : "regu\u0142a";
+  b.rule_kind = "podstawowy";
+  if (b.stay) {
+    const d = csDiff(b.stay.from, b.stay.to) + 1;
+    if (d >= 1 && d <= 10) {
+      b.rule_days = d;
+      b.days_src = "pobyt (kr\xF3tki 1. harmonogram)";
+    }
+  } else if (acc && acc <= b.created) {
+    const d = csDiff(acc, b.created) + 1;
+    if (d >= 1 && d <= 10) {
+      b.rule_days = d;
+      b.days_src = "od za\u0142o\u017Cenia konta do u\u0142o\u017Cenia harmonogramu";
+    }
+  }
+  let idx = CS_SYS.indexOf(b.sys_rule);
+  for (let i = 1; i < G.length; i++) {
+    const g = G[i];
+    if (g.label) {
+      g.sys_rule = g.label;
+      g.sys_src = "opis";
+      const k = CS_SYS.indexOf(g.label);
+      if (k >= 0) idx = k;
+    } else {
+      idx = idx >= 0 ? idx + 1 : -1;
+      g.sys_rule = idx >= 0 && CS_SYS[idx] ? CS_SYS[idx] : "";
+      g.sys_src = "kolejno\u015B\u0107";
+    }
+    const prevSys = i === 1 ? b.sys_rule : G[i - 1].sys_rule;
+    g.rule_days = 3;
+    g.days_src = "3 dni kursu up\u0142ynniania przed startem harmonogramu";
+    g.rule_kind = g.sys_rule && g.sys_rule === prevSys ? "Refresh" : "up\u0142ynnianie";
+    g.fl_from = csShift(g.from, -3);
+    g.fl_to = csShift(g.from, -1);
+  }
+  return G.map((g) => ({
+    start: g.from,
+    first: g.from,
+    created: g.created,
+    end: g.to,
+    cats: g.cats,
+    label: g.label,
+    harms: g.periods.length,
+    visits: g.periods.length,
+    stay: g.stay || null,
+    rule_sys: g.sys_rule || "",
+    sys_src: g.sys_src || "",
+    rule_days: g.rule_days != null ? g.rule_days : null,
+    days_src: g.days_src || "",
+    rule_kind: g.rule_kind || "",
+    fl_from: g.fl_from || "",
+    fl_to: g.fl_to || ""
+  }));
+}
+__name(csBuildCourses, "csBuildCourses");
+function csEnrich(uid, cs, recU, sysU, ML, statDays, CTU) {
+  cs.forEach((c, i) => {
+    const next = cs[i + 1], till = next ? next.start : csDay(Date.now());
+    let n = 0, rev = 0, ok = 0, days = 0;
+    for (const r of recU || []) if (r.d >= c.start && r.d <= till) {
+      n += r.n;
+      rev += r.rev;
+      ok += r.ok;
+      days++;
+    }
+    const sc = {};
+    for (const r of sysU || []) if (r.d >= c.start && r.d <= till) sc[r.s] = (sc[r.s] || 0) + 1;
+    const sys = Object.keys(sc).sort((a, b) => sc[b] - sc[a])[0] || "?";
+    Object.assign(c, { uid, no: i + 1, n, days, fluent: rev ? Math.round(ok / rev * 100) : null, sys, year: c.start.slice(0, 4), gap_next: next ? csDiff(c.end, next.start) : null, last: !next });
+    c.sys_rec = sys;
+    if (c.rule_sys) c.sys = c.rule_sys;
+    c.harm = next ? csDiff(c.start, next.start) : null;
+    const m = ML[uid + "|" + c.created];
+    if (m) {
+      c.mdays = m.days;
+      c.kind = m.kind || "";
+      c.note = m.note || "";
+      if (m.sys) {
+        c.sys_auto = c.sys;
+        c.sys = String(m.sys).toUpperCase();
+        c.msys = true;
+      }
+    }
+    c.est = statDays ? statDays(c.created) : null;
+    if (c.no === 1 && CTU && CTU.length) {
+      const bs = CTU.filter((k) => k.kind === "podstawowy");
+      if (bs.length) {
+        const best = bs.slice().sort((a, b) => Math.abs(csDiff(a.start || c.start, c.start)) - Math.abs(csDiff(b.start || c.start, c.start)))[0];
+        c.contract = { start: best.start || "", end: best.end_date || "", days: best.days, days_max: best.days_max, price: best.price, deposit: best.deposit, currency: best.currency || "PLN" };
+      }
+    }
+    const cdays = c.contract && c.contract.days != null ? c.contract.days : null;
+    c.edays = c.mdays != null ? c.mdays : cdays != null ? cdays : c.rule_days != null ? c.rule_days : null;
+    if (c.mdays == null && cdays != null) {
+      c.days_src = "umowa";
+      c.from_contract = true;
+    }
+    c.ekind = c.kind || c.rule_kind || (c.no === 1 ? "podstawowy" : "");
+  });
+  return cs;
+}
+__name(csEnrich, "csEnrich");
+function csStatDaysFn(recU) {
+  const S = new Set((recU || []).map((r) => r.d));
+  return (cr) => {
+    let e = S.has(cr) ? cr : S.has(csShift(cr, -1)) ? csShift(cr, -1) : null;
+    if (!e) return null;
+    for (; ; ) {
+      const a = csShift(e, -1), b = csShift(e, -2), nx = S.has(a) ? a : S.has(b) ? b : null;
+      if (!nx || csDiff(nx, cr) > 9) break;
+      e = nx;
+    }
+    return csDiff(e, cr) + 1;
+  };
+}
+__name(csStatDaysFn, "csStatDaysFn");
+function csCountry(c) {
+  const t = String(c || "").trim();
+  if (!t) return "?";
+  const k = t.toLowerCase();
+  const M = { pl: "Polska", polska: "Polska", poland: "Polska", sk: "S\u0142owacja", slovensko: "S\u0142owacja", s\u0142owacja: "S\u0142owacja", slovakia: "S\u0142owacja", cz: "Czechy", czechy: "Czechy", "czech republic": "Czechy", \u010Desko: "Czechy", lu: "Luksemburg", luxembourg: "Luksemburg", luksemburg: "Luksemburg", de: "Niemcy", niemcy: "Niemcy", germany: "Niemcy", deutschland: "Niemcy", gb: "Wielka Brytania", uk: "Wielka Brytania", "united kingdom": "Wielka Brytania", "wielka brytania": "Wielka Brytania", anglia: "Wielka Brytania", ie: "Irlandia", ireland: "Irlandia", irlandia: "Irlandia", nl: "Holandia", netherlands: "Holandia", holandia: "Holandia", us: "USA", usa: "USA", no: "Norwegia", norway: "Norwegia", norwegia: "Norwegia", hu: "W\u0119gry", hungary: "W\u0119gry", magyarorsz\u00E1g: "W\u0119gry", w\u0119gry: "W\u0119gry", at: "Austria", austria: "Austria", \u00F6sterreich: "Austria", ae: "ZEA", uae: "ZEA", ua: "Ukraina", ukraine: "Ukraina", ukraina: "Ukraina", fi: "Finlandia", finland: "Finlandia", finlandia: "Finlandia", fr: "Francja", france: "Francja", francja: "Francja", be: "Belgia", belgium: "Belgia", ch: "Szwajcaria", it: "W\u0142ochy", es: "Hiszpania", se: "Szwecja", dk: "Dania", ca: "Kanada", au: "Australia", lt: "Litwa", ro: "Rumunia" };
+  return M[k] || t.charAt(0).toUpperCase() + t.slice(1);
+}
+__name(csCountry, "csCountry");
+async function ctTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_contract (uid TEXT NOT NULL, kind TEXT NOT NULL, start TEXT NOT NULL, end_date TEXT, days INTEGER, days_max INTEGER, price INTEGER, deposit INTEGER, currency TEXT, email TEXT, name TEXT, file TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, kind, start))").run();
+}
+__name(ctTable, "ctTable");
+async function ctLoad(env, uid) {
+  await ctTable(env);
+  const CT = {};
+  try {
+    const q = uid ? env.DB.prepare("SELECT * FROM course_contract WHERE uid = ?").bind(uid) : env.DB.prepare("SELECT * FROM course_contract");
+    ((await q.all()).results || []).forEach((r) => {
+      (CT[r.uid] = CT[r.uid] || []).push(r);
+    });
+  } catch (e) {
+  }
+  return CT;
+}
+__name(ctLoad, "ctLoad");
+function csFold(x) {
+  return String(x || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").replace(/[^a-z0-9@. ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+__name(csFold, "csFold");
+async function clTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_len (uid TEXT NOT NULL, created TEXT NOT NULL, days INTEGER, kind TEXT, note TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, created))").run();
+  try {
+    await env.DB.prepare("ALTER TABLE course_len ADD COLUMN sys TEXT").run();
+  } catch (e) {
+  }
+}
+__name(clTable, "clTable");
+async function contractsMatch(env, rows) {
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  let users, fv;
+  try {
+    users = (await pg.query(`SELECT id::text AS id, first_name, last_name, email, created_at FROM users u WHERE (to_jsonb(u) ->> 'deleted_at') IS NULL`)).rows;
+    fv = (await pg.query(`SELECT student_id::text AS uid, MIN(date) AS first FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL GROUP BY 1`)).rows;
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  const F = {};
+  fv.forEach((r) => {
+    F[r.uid] = csDay(r.first);
+  });
+  const byMail = {};
+  users.forEach((u) => {
+    if (u.email) byMail[String(u.email).toLowerCase().trim()] = u;
+  });
+  const nm = users.filter((u) => u.first_name && u.last_name && F[u.id]).map((u) => ({ u, f: csFold(u.first_name).split(" ")[0], l: csFold(u.last_name) }));
+  const out = rows.map((r, i) => {
+    let u = byMail[String(r.email || "").toLowerCase().trim()], how = u ? "e-mail" : "";
+    if (u && !F[u.id]) {
+      const txt = " " + csFold((r.name || "") + " " + (r.hint || "")) + " ";
+      const alt = nm.filter((x) => txt.includes(" " + x.l + " ") && txt.includes(" " + x.f));
+      if (alt.length === 1) {
+        u = alt[0].u;
+        how = "nazwisko (e-mail rodzica/bez harmonogramu)";
+      }
+    }
+    if (!u) {
+      const txt = " " + csFold((r.name || "") + " " + (r.hint || "")) + " ";
+      const c = nm.filter((x) => txt.includes(" " + x.l + " ") && txt.includes(" " + x.f));
+      if (c.length === 1) {
+        u = c[0].u;
+        how = "imi\u0119 i nazwisko";
+      } else if (c.length > 1) return { i, how: "kilku pasuj\u0105cych", cands: c.slice(0, 5).map((x) => ({ uid: x.u.id, name: x.u.first_name + " " + x.u.last_name, email: x.u.email })) };
+    }
+    if (!u) return { i, how: "" };
+    return { i, uid: u.id, ns_name: ((u.first_name || "") + " " + (u.last_name || "")).trim(), ns_email: u.email, how, acc: u.created_at ? csDay(u.created_at) : "", first: F[u.id] || "" };
+  });
+  return { ok: true, rows: out };
+}
+__name(contractsMatch, "contractsMatch");
+async function contractsSave(env, rows, by) {
+  await ctTable(env);
+  let n = 0;
+  const at = Math.floor(Date.now() / 1e3), I = /* @__PURE__ */ __name((x) => x == null || x === "" || !isFinite(Number(x)) ? null : Math.round(Number(x)), "I");
+  for (const r of rows) {
+    if (!r.uid) continue;
+    const kind = r.kind === "up\u0142ynnianie" ? "up\u0142ynnianie" : "podstawowy", st = /^\d{4}-\d{2}-\d{2}$/.test(r.start || "") ? r.start : "";
+    if (r.remove) {
+      await env.DB.prepare("DELETE FROM course_contract WHERE uid = ? AND kind = ? AND start = ?").bind(String(r.uid), kind, st).run();
+      n++;
       continue;
     }
-    courses.push({ start: b.created < first ? b.created : first, created: b.created, end: last, visits: b.dates.length });
+    await env.DB.prepare("INSERT INTO course_contract (uid, kind, start, end_date, days, days_max, price, deposit, currency, email, name, file, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid, kind, start) DO UPDATE SET end_date=excluded.end_date, days=excluded.days, days_max=excluded.days_max, price=excluded.price, deposit=excluded.deposit, currency=excluded.currency, email=excluded.email, name=excluded.name, file=excluded.file, by_email=excluded.by_email, at=excluded.at").bind(String(r.uid), kind, st, /^\d{4}-\d{2}-\d{2}$/.test(r.end || "") ? r.end : null, I(r.days), I(r.days_max), I(r.price), I(r.deposit), String(r.currency || "PLN").slice(0, 5), String(r.email || "").slice(0, 120), String(r.name || "").slice(0, 120), String(r.file || "").slice(0, 200), String(by || ""), at).run();
+    n++;
   }
-  return courses;
+  return { ok: true, saved: n };
 }
-__name(csGroupCourses, "csGroupCourses");
-async function courseStats(env) {
+__name(contractsSave, "contractsSave");
+async function courseInfo(env, sid) {
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  let vis, u, recs, sysRecs;
+  try {
+    vis = (await pg.query(`SELECT date, created_at, to_jsonb(vd) ->> 'additional_requirements' AS ar, (SELECT COUNT(*)::int FROM visit_record_requirements r WHERE r.visit_date_id = vd.id) AS cats FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id::text = $1`, [sid])).rows;
+    u = (await pg.query(`SELECT created_at FROM users WHERE id::text = $1`, [sid])).rows[0] || {};
+    recs = (await pg.query(`SELECT COALESCE(date, created_at::date)::text AS d, COUNT(*)::int AS n, SUM(CASE WHEN reviewed_at IS NOT NULL THEN 1 ELSE 0 END)::int AS rev, SUM(CASE WHEN is_correct = true THEN 1 ELSE 0 END)::int AS ok
+      FROM records WHERE deleted_at IS NULL AND record_file IS NOT NULL AND user_id::text = $1 GROUP BY 1`, [sid])).rows;
+    sysRecs = (await pg.query(`SELECT id::text AS id, COALESCE(date, created_at::date)::text AS d, record_file FROM records WHERE deleted_at IS NULL AND record_file ~ 's\\)?_?-[A-Za-z][A-Za-z0-9]*-[A-Za-z]' AND user_id::text = $1`, [sid])).rows;
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  const ov = {};
+  try {
+    for (const x of (await env.DB.prepare("SELECT ns_record_id, system FROM record_system_override").all()).results || []) ov[x.ns_record_id] = x.system;
+  } catch (e) {
+  }
+  await clTable(env);
+  const ML = {};
+  try {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
+      ML[r.uid + "|" + r.created] = r;
+    });
+  } catch (e) {
+  }
+  const sysU = [];
+  sysRecs.forEach((r) => {
+    const f = txFileSysMood(r.record_file), s = ov[r.id] || f && f.system;
+    if (s) sysU.push({ d: r.d, s: String(s).toUpperCase() });
+  });
+  const v = vis.map((r) => ({ date: csDay(r.date), created: csDay(r.created_at), cats: r.cats, label: csLabel(r.ar) }));
+  const CT = await ctLoad(env, sid);
+  const cs = csEnrich(sid, csBuildCourses(v, u.created_at ? csDay(u.created_at) : ""), recs, sysU, ML, csStatDaysFn(recs), CT[sid]);
+  return { ok: true, courses: cs.map((c) => ({
+    no: c.no,
+    sys: c.sys,
+    sys_src: c.msys ? "r\u0119cznie" : c.sys_src,
+    sys_rec: c.sys_rec,
+    start: c.start,
+    end: c.end,
+    created: c.created,
+    harms: c.harms,
+    cats: c.cats,
+    stay: c.stay,
+    days: c.edays != null ? c.edays : c.est,
+    days_src: c.mdays != null ? "r\u0119cznie" : c.from_contract ? "umowa" : c.rule_days != null ? c.days_src : c.est != null ? "szacunek z nagra\u0144" : "",
+    contract: c.contract || null,
+    kind: c.ekind,
+    note: c.note || "",
+    fl_from: c.fl_from,
+    fl_to: c.fl_to,
+    last: c.last,
+    m_days: c.mdays != null ? c.mdays : null,
+    m_kind: c.kind || "",
+    m_sys: c.msys ? c.sys : ""
+  })) };
+}
+__name(courseInfo, "courseInfo");
+async function courseStats(env, F) {
+  F = F || {};
   const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
   await pg.connect();
   let vis, users, recs, sysRecs;
   try {
-    vis = (await pg.query(`SELECT student_id::text AS uid, date, created_at FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id IS NOT NULL ORDER BY student_id, created_at`)).rows;
+    vis = (await pg.query(`SELECT student_id::text AS uid, date, created_at, trainer_id::text AS tid, to_jsonb(vd) ->> 'additional_requirements' AS ar, (SELECT COUNT(*)::int FROM visit_record_requirements r WHERE r.visit_date_id = vd.id) AS cats FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id IS NOT NULL ORDER BY student_id, created_at`)).rows;
     const uids = [...new Set(vis.map((r) => r.uid))];
-    users = (await pg.query(`SELECT id::text AS id, first_name, last_name, email, country, to_jsonb(u) ->> 'birth_date' AS birth_date FROM users u WHERE id::text = ANY($1::text[])`, [uids])).rows;
+    const tids = [...new Set(vis.map((r) => r.tid).filter(Boolean))];
+    users = (await pg.query(`SELECT id::text AS id, first_name, last_name, email, country, to_jsonb(u) ->> 'birth_date' AS birth_date, created_at FROM users u WHERE id::text = ANY($1::text[])`, [uids.concat(tids)])).rows;
     recs = (await pg.query(`SELECT user_id::text AS uid, COALESCE(date, created_at::date)::text AS d, COUNT(*)::int AS n,
         SUM(CASE WHEN reviewed_at IS NOT NULL THEN 1 ELSE 0 END)::int AS rev, SUM(CASE WHEN is_correct = true THEN 1 ELSE 0 END)::int AS ok
       FROM records WHERE deleted_at IS NULL AND record_file IS NOT NULL AND user_id::text = ANY($1::text[]) GROUP BY 1, 2`, [uids])).rows;
@@ -14179,14 +14522,46 @@ async function courseStats(env) {
   users.forEach((u) => {
     U[u.id] = u;
   });
-  const byU = {};
+  const byU0 = {}, firstT = {};
   vis.forEach((r) => {
-    (byU[r.uid] = byU[r.uid] || []).push({ date: csDay(r.date), created: csDay(r.created_at) });
+    (byU0[r.uid] = byU0[r.uid] || []).push({ date: csDay(r.date), created: csDay(r.created_at), cats: r.cats, label: csLabel(r.ar) });
+    if (r.tid && !firstT[r.uid]) firstT[r.uid] = r.tid;
+  });
+  const tCnt = {}, cCnt = {};
+  Object.keys(byU0).forEach((uid) => {
+    const t = firstT[uid] || "?";
+    tCnt[t] = (tCnt[t] || 0) + 1;
+    const c = csCountry(U[uid] && U[uid].country);
+    cCnt[c] = (cCnt[c] || 0) + 1;
+  });
+  const tName = /* @__PURE__ */ __name((id) => {
+    const u = U[id];
+    return u ? ((u.first_name || "") + " " + (u.last_name || "")).trim() || u.email || id : "bez trenera";
+  }, "tName");
+  const facets = {
+    trainers: Object.keys(tCnt).map((id) => ({ id, name: id === "?" ? "bez trenera" : tName(id), n: tCnt[id] })).sort((a, b) => b.n - a.n),
+    countries: Object.keys(cCnt).map((c) => ({ c, n: cCnt[c] })).sort((a, b) => b.n - a.n)
+  };
+  const fT = String(F.trainer || ""), fC = String(F.country || ""), fTs = fT ? fT.split(",").filter(Boolean) : [], fCs = fC ? fC.split("|").filter(Boolean) : [];
+  const byU = {};
+  Object.keys(byU0).forEach((uid) => {
+    if (fTs.length && !fTs.includes(firstT[uid] || "?")) return;
+    if (fCs.length && !fCs.includes(csCountry(U[uid] && U[uid].country))) return;
+    byU[uid] = byU0[uid];
   });
   const dayRec = {};
   recs.forEach((r) => {
     (dayRec[r.uid] = dayRec[r.uid] || []).push(r);
   });
+  await clTable(env);
+  const ML = {};
+  try {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys FROM course_len").all()).results || []).forEach((r) => {
+      ML[r.uid + "|" + r.created] = r;
+    });
+  } catch (e) {
+  }
+  const CT = await ctLoad(env);
   const daySys = {};
   sysRecs.forEach((r) => {
     const f = txFileSysMood(r.record_file), s = ov[r.id] || f && f.system;
@@ -14195,22 +14570,8 @@ async function courseStats(env) {
   });
   const today = csDay(Date.now()), all = [];
   for (const [uid, v] of Object.entries(byU)) {
-    const cs = csGroupCourses(v);
-    cs.forEach((c, i) => {
-      const next = cs[i + 1], till = next ? next.start : csDay(Date.now());
-      let n = 0, rev = 0, ok = 0, days = 0;
-      for (const r of dayRec[uid] || []) if (r.d >= c.start && r.d <= till) {
-        n += r.n;
-        rev += r.rev;
-        ok += r.ok;
-        days++;
-      }
-      const sc = {};
-      for (const r of daySys[uid] || []) if (r.d >= c.start && r.d <= till) sc[r.s] = (sc[r.s] || 0) + 1;
-      const sys = Object.keys(sc).sort((a, b) => sc[b] - sc[a])[0] || "?";
-      Object.assign(c, { uid, no: i + 1, n, days, fluent: rev ? Math.round(ok / rev * 100) : null, sys, year: c.start.slice(0, 4), gap_next: next ? csDiff(c.end, next.start) : null, last: !next });
-      all.push(c);
-    });
+    const acc = U[uid] && U[uid].created_at ? csDay(U[uid].created_at) : "";
+    csEnrich(uid, csBuildCourses(v, acc), dayRec[uid], daySys[uid], ML, csStatDaysFn(dayRec[uid]), CT[uid]).forEach((c) => all.push(c));
   }
   const maxNo = {};
   all.forEach((c) => {
@@ -14325,6 +14686,64 @@ async function courseStats(env) {
     const n30 = rr.filter((r) => csDiff(r.d, today) <= 30).reduce((p, r) => p + r.n, 0);
     return { id: c.uid, name: ((u.first_name || "") + " " + (u.last_name || "")).trim(), email: u.email || "", country: u.country || "", courses: c.no, last_sys: c.sys, end: c.end, since_days: csDiff(c.end, today), fluent: c.fluent, recordings: c.n, last_rec: last, rec_30d: n30 };
   }).sort((a, b) => b.rec_30d - a.rec_30d || a.since_days - b.since_days);
+  const statDays = /* @__PURE__ */ __name((uid, cr) => {
+    const S = new Set((dayRec[uid] || []).map((r) => r.d)), sh = /* @__PURE__ */ __name((d, k) => new Date(Date.parse(d + "T12:00:00Z") + k * 864e5).toISOString().slice(0, 10), "sh");
+    let e = S.has(cr) ? cr : S.has(sh(cr, -1)) ? sh(cr, -1) : null;
+    if (!e) return null;
+    for (; ; ) {
+      const a = sh(e, -1), b = sh(e, -2), nx = S.has(a) ? a : S.has(b) ? b : null;
+      if (!nx || csDiff(nx, cr) > 9) break;
+      e = nx;
+    }
+    return csDiff(e, cr) + 1;
+  }, "statDays");
+  const bY = {};
+  all.filter((c) => c.no === 1).forEach((c) => {
+    const y = (c.created || c.start).slice(0, 4), o = bY[y] = bY[y] || { year: y, students: 0, man: 0, rul: 0, stat: [], harm: [], visits: [] };
+    o.students++;
+    o.stat.push(c.edays != null ? c.edays : c.est);
+    if (c.mdays != null) o.man = (o.man || 0) + 1;
+    else if (c.rule_days != null) o.rul = (o.rul || 0) + 1;
+    o.harm.push(c.harm);
+    o.visits.push(c.visits);
+  });
+  const basicByYear = Object.values(bY).sort((a, b) => a.year.localeCompare(b.year)).map((o) => {
+    const k = o.stat.filter((x) => x != null), dist = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6+": 0 };
+    k.forEach((x) => {
+      dist[x >= 6 ? "6+" : String(x)]++;
+    });
+    return { year: o.year, students: o.students, stat_manual: o.man, stat_rule: o.rul, stat_known: k.length, stat_days: csQ(k), stat_dist: dist, harm_days: csQ(o.harm), visits: csQ(o.visits) };
+  });
+  const sY = {};
+  all.forEach((c) => {
+    const y = c.start.slice(0, 4), o = sY[y] = sY[y] || { year: y, basic: 0, bdays: [], next: 0, sys: {}, fl_days: 0, fl_known: 0 };
+    if (c.no === 1) {
+      o.basic++;
+      o.bdays.push(c.edays != null ? c.edays : c.est);
+      if (c.contract && c.contract.price) (o.prices = o.prices || []).push(c.contract.price);
+    } else {
+      o.next++;
+      const k = c.sys && c.sys !== "?" ? c.sys : "?";
+      o.sys[k] = (o.sys[k] || 0) + 1;
+      if (c.edays != null) {
+        o.fl_days += c.edays;
+        o.fl_known++;
+      }
+    }
+  });
+  const sysYears = Object.values(sY).sort((a, b) => b.year.localeCompare(a.year)).map((o) => ({ year: o.year, basic: o.basic, basic_days: csQ(o.bdays), basic_days_sum: o.bdays.filter((x) => x != null).reduce((p, q) => p + q, 0), next: o.next, sys: o.sys, fl_days: o.fl_days, fl_known: o.fl_known, price: csQ(o.prices || []), price_n: (o.prices || []).length }));
+  const courseList = all.map((c) => {
+    const u = U[c.uid] || {};
+    return { uid: c.uid, name: ((u.first_name || "") + " " + (u.last_name || "")).trim() || u.email || c.uid, country: csCountry(u.country), no: c.no, created: c.created || c.start, end: c.end, sys: c.sys, sys_auto: c.msys ? c.sys_auto : c.sys, sys_rec: c.sys_rec, sys_rule: c.rule_sys || "", sys_src: c.sys_src || "", label: c.label || "", msys: !!c.msys, cats: c.cats, harms: c.harms, stay: c.stay || null, start: c.start, est: c.est, rule_days: c.from_contract ? c.contract.days : c.rule_days != null ? c.rule_days : null, contract: c.contract || null, days_src: c.days_src || "", rule_kind: c.rule_kind || "", fl_from: c.fl_from || "", fl_to: c.fl_to || "", days: c.mdays != null ? c.mdays : null, kind: c.kind || "", note: c.note || "" };
+  }).sort((a, b) => b.created.localeCompare(a.created));
+  const lk = {};
+  all.forEach((c) => {
+    if (c.edays == null) return;
+    const k = c.ekind || "kolejny (bez rodzaju)", o = lk[k] = lk[k] || { d: [], man: 0 };
+    o.d.push(c.edays);
+    if (c.mdays != null) o.man++;
+  });
+  const levels = Object.keys(lk).map((k) => ({ kind: k, n: lk[k].d.length, manual: lk[k].man, days: csQ(lk[k].d) })).sort((a, b) => b.n - a.n);
   return {
     ok: true,
     at: Math.floor(Date.now() / 1e3),
@@ -14332,6 +14751,12 @@ async function courseStats(env) {
     courses: all.length,
     funnel,
     gapBuckets,
+    facets,
+    basicByYear,
+    courseList,
+    levels,
+    sysYears,
+    filter: { trainer: fT, country: fC, trainer_name: fTs.map((t) => t === "?" ? "bez trenera" : tName(t)).join(", ") },
     gapStats: Object.fromEntries(Object.entries(gapBy).map(([k, v]) => [k, csQ(v)])),
     years: Object.values(years).sort((a, b) => a.year.localeCompare(b.year)),
     cohorts,
