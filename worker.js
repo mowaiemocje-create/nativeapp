@@ -6695,6 +6695,54 @@ var worker_default = {
           return json({ error: String(e.message || e) }, 500);
         }
       }
+      if (url.pathname.startsWith("/admin/student-files")) {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS student_files (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, name TEXT, kind TEXT, size INTEGER, mime TEXT, r2key TEXT, note TEXT, sha TEXT, by_email TEXT, at INTEGER)").run();
+        const sub = url.pathname.slice("/admin/student-files".length);
+        if (sub === "" && request.method === "GET") {
+          const uid = url.searchParams.get("uid");
+          const q = uid ? env.DB.prepare("SELECT id, uid, name, kind, size, mime, note, by_email, at FROM student_files WHERE uid = ? ORDER BY at DESC").bind(uid) : env.DB.prepare("SELECT uid, COUNT(*) AS n FROM student_files GROUP BY uid");
+          return json({ ok: true, files: (await q.all()).results || [] });
+        }
+        if (sub === "/upload" && request.method === "POST") {
+          const uid = String(url.searchParams.get("uid") || ""), name = String(url.searchParams.get("name") || "plik").slice(0, 200), kind = String(url.searchParams.get("kind") || "inne").slice(0, 40);
+          if (!/^[0-9a-f-]{8,40}$/i.test(uid)) return json({ error: "Brak kursanta" }, 400);
+          const buf = await request.arrayBuffer();
+          if (!buf.byteLength) return json({ error: "Pusty plik" }, 400);
+          if (buf.byteLength > 25 * 1024 * 1024) return json({ error: "Plik wi\u0119kszy ni\u017C 25 MB" }, 413);
+          const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map((b) => b.toString(16).padStart(2, "0")).join("");
+          const dup = await env.DB.prepare("SELECT id FROM student_files WHERE uid = ? AND sha = ?").bind(uid, sha).first();
+          if (dup) return json({ ok: true, id: dup.id, duplicate: true });
+          const mime = request.headers.get("Content-Type") || "application/octet-stream", key = `student-files/${uid}/${Date.now()}-${sha.slice(0, 10)}`;
+          await env.RECORDINGS.put(key, buf, { httpMetadata: { contentType: mime } });
+          const r = await env.DB.prepare("INSERT INTO student_files (uid, name, kind, size, mime, r2key, note, sha, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(uid, name, kind, buf.byteLength, mime, key, String(url.searchParams.get("note") || "").slice(0, 300), sha, who.email, Math.floor(Date.now() / 1e3)).run();
+          return json({ ok: true, id: r.meta.last_row_id });
+        }
+        if (sub === "/get" && request.method === "GET") {
+          const row = await env.DB.prepare("SELECT * FROM student_files WHERE id = ?").bind(url.searchParams.get("id")).first();
+          if (!row) return json({ error: "Nie ma pliku" }, 404);
+          const obj = await env.RECORDINGS.get(row.r2key);
+          if (!obj) return json({ error: "Brak pliku w magazynie" }, 404);
+          return new Response(obj.body, { headers: { "Content-Type": row.mime || "application/octet-stream", "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(row.name || "plik")}`, "Cache-Control": "private, no-store", "Access-Control-Allow-Origin": "*" } });
+        }
+        if (sub === "/delete" && request.method === "POST") {
+          const row = await env.DB.prepare("SELECT * FROM student_files WHERE id = ?").bind(url.searchParams.get("id")).first();
+          if (!row) return json({ ok: true });
+          try {
+            await env.RECORDINGS.delete(row.r2key);
+          } catch (e) {
+          }
+          await env.DB.prepare("DELETE FROM student_files WHERE id = ?").bind(row.id).run();
+          return json({ ok: true });
+        }
+        if (sub === "/kind" && request.method === "POST") {
+          await env.DB.prepare("UPDATE student_files SET kind = ?, note = ? WHERE id = ?").bind(String(url.searchParams.get("kind") || "inne").slice(0, 40), String(url.searchParams.get("note") || "").slice(0, 300), url.searchParams.get("id")).run();
+          return json({ ok: true });
+        }
+        return json({ error: "Nieznana operacja" }, 404);
+      }
       if ((url.pathname === "/admin/contracts/match" || url.pathname === "/admin/contracts/save") && request.method === "POST") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
@@ -6706,21 +6754,70 @@ var worker_default = {
           return json({ error: String(e.message || e) }, 500);
         }
       }
+      if (url.pathname === "/admin/course-segments") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS app_kv (k TEXT PRIMARY KEY, v TEXT, by_email TEXT, at INTEGER)").run();
+        if (request.method === "POST") {
+          const b = await request.json().catch(() => ({}));
+          const segs2 = Array.isArray(b.segments) ? b.segments.slice(0, 20) : [];
+          await env.DB.prepare("INSERT INTO app_kv (k, v, by_email, at) VALUES ('course_segments', ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, by_email = excluded.by_email, at = excluded.at").bind(JSON.stringify(segs2), who.email, Math.floor(Date.now() / 1e3)).run();
+          return json({ ok: true });
+        }
+        const r = await env.DB.prepare("SELECT v FROM app_kv WHERE k = 'course_segments'").first();
+        let segs = null;
+        try {
+          segs = r ? JSON.parse(r.v) : null;
+        } catch (e) {
+        }
+        return json({ ok: true, segments: segs });
+      }
+      if (url.pathname === "/admin/course-len/bulk" && request.method === "POST") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        const b = await request.json().catch(() => ({})), items = Array.isArray(b.items) ? b.items.slice(0, 2e3) : [];
+        await clTable(env);
+        const st = [];
+        const at = Math.floor(Date.now() / 1e3);
+        for (const it of items) {
+          const uid = String(it.uid || "").slice(0, 40), cr = String(it.created || "").slice(0, 20);
+          if (!uid || !/^(\d{4}-\d{2}-\d{2}|x\d{6,16})$/.test(cr)) continue;
+          st.push(env.DB.prepare("INSERT INTO course_len (uid, created, hidden, by_email, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET hidden = excluded.hidden, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, it.hidden ? 1 : 0, who.email, at));
+        }
+        for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+        return json({ ok: true, saved: st.length });
+      }
       if (url.pathname === "/admin/course-len" && request.method === "POST") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
-        const b = await request.json().catch(() => ({})), uid = String(b.uid || "").slice(0, 40), cr = String(b.created || "").slice(0, 10);
-        if (!uid || !/^\d{4}-\d{2}-\d{2}$/.test(cr)) return json({ error: "Brak kursu" }, 400);
+        const b = await request.json().catch(() => ({})), uid = String(b.uid || "").slice(0, 40), cr = String(b.created || "").slice(0, 20);
+        if (!uid || !/^(\d{4}-\d{2}-\d{2}|x\d{6,16})$/.test(cr)) return json({ error: "Brak kursu" }, 400);
+        if (b.del) {
+          await clTable(env);
+          await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          return json({ ok: true, deleted: true });
+        }
         await clTable(env);
-        const d = b.days === "" || b.days == null ? null : Math.round(Number(b.days));
+        let d = b.days === "" || b.days == null ? null : Math.round(Number(b.days));
+        if (Array.isArray(b.dates) && b.dates.length) d = new Set(b.dates.filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x)))).size;
         const sy = String(b.sys || "").trim().toUpperCase().slice(0, 20);
-        if ((d == null || !isFinite(d)) && !b.kind && !b.note && !sy) {
+        const pr = b.price === "" || b.price == null || !isFinite(Number(b.price)) ? null : Math.round(Number(b.price)), isD = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "isD");
+        const dl = Array.isArray(b.dates) ? [...new Set(b.dates.map(isD).filter(Boolean))].sort().slice(0, 15) : [];
+        let cs = isD(b.cstart), ce = isD(b.cend);
+        if (dl.length) {
+          cs = dl[0];
+          ce = dl[dl.length - 1];
+        }
+        const ss = b.sessions === "" || b.sessions == null || !isFinite(Number(b.sessions)) ? null : Math.max(0, Math.min(200, Math.round(Number(b.sessions))));
+        if ((d == null || !isFinite(d)) && !b.kind && !b.note && !sy && pr == null && !cs && !ce && !dl.length && ss == null && !b.hidden && !b.extra) {
           await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).run();
           return json({ ok: true, deleted: true });
         }
         if (d != null && (!isFinite(d) || d < 0 || d > 60)) return json({ error: "Dni: 0\u201360" }, 400);
-        await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET days = excluded.days, kind = excluded.kind, note = excluded.note, sys = excluded.sys, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, d, String(b.kind || "").slice(0, 40), String(b.note || "").slice(0, 300), String(who.email || ""), Math.floor(Date.now() / 1e3), sy || null).run();
+        await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET sessions = excluded.sessions, hidden = excluded.hidden, extra = excluded.extra, days = excluded.days, kind = excluded.kind, note = excluded.note, sys = excluded.sys, price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, d, String(b.kind || "").slice(0, 40), String(b.note || "").slice(0, 300), String(who.email || ""), Math.floor(Date.now() / 1e3), sy || null, pr, String(b.currency || "PLN").slice(0, 5), cs, ce, dl.length ? JSON.stringify(dl) : null, ss, b.hidden ? 1 : 0, b.extra || cr.startsWith("x") ? 1 : 0).run();
         return json({ ok: true });
       }
       if (url.pathname === "/admin/course-stats" && request.method === "GET") {
@@ -14168,6 +14265,7 @@ function csQ(a) {
   return { n: v.length, p25: at(0.25), med: at(0.5), p75: at(0.75) };
 }
 __name(csQ, "csQ");
+var CS_ONLINE_RATE = 500;
 var CS_SYS = ["BASIC", "U1", "U1K", "FIX", "K1", "K2", "FULL"];
 function csShift(d, k) {
   return new Date(Date.parse(d + "T12:00:00Z") + k * 864e5).toISOString().slice(0, 10);
@@ -14199,7 +14297,7 @@ function csBuildCourses(periods, acc) {
       g.to = p.to;
       g.cats = Math.max(g.cats, p.cats);
       if (!g.label && p.label) g.label = p.label;
-    } else G.push({ created: p.created, from: p.from, to: p.to, cats: p.cats, label: p.label || "", periods: [p] });
+    } else G.push({ created: p.created, from: p.from, to: p.to, cats: p.cats, label: p.label || "", tid: p.tid || "", periods: [p] });
   }
   if (!G.length) return [];
   const b = G[0], merge = /* @__PURE__ */ __name((g) => {
@@ -14217,13 +14315,13 @@ function csBuildCourses(periods, acc) {
   b.rule_kind = "podstawowy";
   if (b.stay) {
     const d = csDiff(b.stay.from, b.stay.to) + 1;
-    if (d >= 1 && d <= 10) {
+    if (d >= 5 && d <= 9) {
       b.rule_days = d;
       b.days_src = "pobyt (kr\xF3tki 1. harmonogram)";
     }
   } else if (acc && acc <= b.created) {
     const d = csDiff(acc, b.created) + 1;
-    if (d >= 1 && d <= 10) {
+    if (d >= 5 && d <= 9) {
       b.rule_days = d;
       b.days_src = "od za\u0142o\u017Cenia konta do u\u0142o\u017Cenia harmonogramu";
     }
@@ -14249,6 +14347,7 @@ function csBuildCourses(periods, acc) {
     g.fl_to = csShift(g.from, -1);
   }
   return G.map((g) => ({
+    tid: g.tid || "",
     start: g.from,
     first: g.from,
     created: g.created,
@@ -14268,7 +14367,8 @@ function csBuildCourses(periods, acc) {
   }));
 }
 __name(csBuildCourses, "csBuildCourses");
-function csEnrich(uid, cs, recU, sysU, ML, statDays, CTU) {
+function csEnrich(uid, cs, recU, sysU, ML, statDays, CTU, RSU) {
+  const used = /* @__PURE__ */ new Set();
   cs.forEach((c, i) => {
     const next = cs[i + 1], till = next ? next.start : csDay(Date.now());
     let n = 0, rev = 0, ok = 0, days = 0;
@@ -14304,17 +14404,156 @@ function csEnrich(uid, cs, recU, sysU, ML, statDays, CTU) {
         c.contract = { start: best.start || "", end: best.end_date || "", days: best.days, days_max: best.days_max, price: best.price, deposit: best.deposit, currency: best.currency || "PLN" };
       }
     }
-    const cdays = c.contract && c.contract.days != null ? c.contract.days : null;
+    if (RSU && RSU.length) {
+      const want = c.no === 1 ? "podstawowy" : "fluency", ref = c.no === 1 ? c.start : c.fl_from || c.start, lim = c.no === 1 ? 120 : 45;
+      const cand = RSU.filter((r) => !used.has(r.id) && (r.kind || "podstawowy") === want && r.start_date && Math.abs(csDiff(r.start_date, ref)) <= lim).sort((a, b) => Math.abs(csDiff(a.start_date, ref)) - Math.abs(csDiff(b.start_date, ref)))[0];
+      if (cand) {
+        used.add(cand.id);
+        c.res = { id: cand.id, start: cand.start_date, days: cand.days, price: cand.price, currency: cand.currency || "PLN", paid: cand.paid_total, sys: cand.sys || "" };
+      }
+    }
+    const cdays = c.contract && c.contract.days != null ? c.contract.days : c.res && c.res.days ? c.res.days : null;
     c.edays = c.mdays != null ? c.mdays : cdays != null ? cdays : c.rule_days != null ? c.rule_days : null;
     if (c.mdays == null && cdays != null) {
-      c.days_src = "umowa";
+      c.days_src = c.contract && c.contract.days != null ? "umowa" : "rezerwacja";
       c.from_contract = true;
+    }
+    c.mprice = m && m.price != null ? m.price : null;
+    c.mcstart = m && m.cstart || "";
+    c.mcend = m && m.cend || "";
+    const cp = c.contract && c.contract.price ? [c.contract.price, c.contract.currency || "PLN", "umowa"] : c.res && c.res.price ? [c.res.price, c.res.currency, "rezerwacja"] : null;
+    c.sessions = m && m.sessions != null ? m.sessions : null;
+    const sp = c.sessions ? [c.sessions * CS_ONLINE_RATE, "PLN", "sesje online \xD7 " + CS_ONLINE_RATE + " z\u0142"] : null;
+    if (sp && c.mprice == null) {
+      c.price = sp[0];
+      c.currency = "PLN";
+      c.price_src = sp[2];
+    } else
+      c.price = c.mprice != null ? c.mprice : cp ? cp[0] : null;
+    if (!(sp && c.mprice == null)) {
+      c.currency = c.mprice != null ? m.currency || "PLN" : cp ? cp[1] : "PLN";
+      c.price_src = c.mprice != null ? "r\u0119cznie" : cp ? cp[2] : "";
+    }
+    const ad = c.contract && c.contract.start ? [c.contract.start, c.contract.end, "umowa"] : c.res && c.res.start ? [c.res.start, c.res.days ? csShift(c.res.start, c.res.days - 1) : "", "rezerwacja"] : c.no === 1 ? c.stay ? [c.stay.from, c.stay.to, "pobyt z harmonogramu"] : ["", "", ""] : [c.fl_from, c.fl_to, "regu\u0142a 3 dni"];
+    c.cstart = c.mcstart || ad[0] || "";
+    c.cend = c.mcend || ad[1] || "";
+    c.cdate_src = c.mcstart || c.mcend ? "r\u0119cznie" : ad[2];
+    let md = [];
+    try {
+      md = m && m.dates ? JSON.parse(m.dates) : [];
+    } catch (e) {
+      md = [];
+    }
+    if (md.length) {
+      c.dates = md;
+      c.dates_src = "r\u0119cznie";
+      c.mdates = md;
+      c.cstart = md[0];
+      c.cend = md[md.length - 1];
+      c.cdate_src = "r\u0119cznie";
+      if (c.mdays == null) c.edays = md.length;
+    } else {
+      const L = [];
+      if (c.cstart) {
+        let t = c.cstart;
+        const n2 = c.edays;
+        for (let g = 0; g < 45 && L.length < 15; g++) {
+          if (c.cend && !n2 && t > c.cend) break;
+          if ((/* @__PURE__ */ new Date(t + "T12:00:00Z")).getUTCDay() !== 0) {
+            L.push(t);
+            if (n2 && L.length >= n2) break;
+          }
+          t = csShift(t, 1);
+          if (!c.cend && !n2) break;
+        }
+      }
+      c.dates = L;
+      c.dates_src = c.cdate_src;
+      c.mdates = null;
+      if (L.length) c.cend = L[L.length - 1];
+      if (c.sessions && c.mdays == null && !(c.contract || c.res)) {
+        c.dates = [];
+        c.dates_src = "online";
+        c.edays = null;
+        c.cdate_src = "online";
+      }
     }
     c.ekind = c.kind || c.rule_kind || (c.no === 1 ? "podstawowy" : "");
   });
   return cs;
 }
 __name(csEnrich, "csEnrich");
+function csMergeExtras(uid, cs, ML) {
+  const ex = [];
+  for (const [k, m] of Object.entries(ML)) {
+    if (!k.startsWith(uid + "|x") || !m.extra) continue;
+    let ds = [];
+    try {
+      ds = m.dates ? JSON.parse(m.dates) : [];
+    } catch (e) {
+      ds = [];
+    }
+    if (!ds.length && m.cstart && m.days) {
+      let t = m.cstart;
+      for (let g = 0; g < 40 && ds.length < m.days; g++) {
+        if ((/* @__PURE__ */ new Date(t + "T12:00:00Z")).getUTCDay() !== 0) ds.push(t);
+        t = csShift(t, 1);
+      }
+    }
+    const st = ds[0] || m.cstart || "";
+    if (!st) continue;
+    const price = m.price != null ? m.price : m.sessions ? m.sessions * CS_ONLINE_RATE : null;
+    ex.push({
+      uid,
+      created: m.created,
+      extra: true,
+      start: st,
+      first: st,
+      end: ds[ds.length - 1] || m.cend || st,
+      cstart: st,
+      cend: ds[ds.length - 1] || m.cend || st,
+      dates: ds,
+      dates_src: "r\u0119cznie",
+      mdates: null,
+      mcstart: m.cstart || "",
+      mcend: m.cend || "",
+      sys: m.sys ? String(m.sys).toUpperCase() : "?",
+      msys: !!m.sys,
+      sys_rec: "?",
+      rule_sys: "",
+      sys_src: "r\u0119cznie",
+      kind: m.kind || "",
+      ekind: m.kind || "",
+      note: m.note || "",
+      mdays: m.days,
+      edays: ds.length || m.days || null,
+      rule_days: null,
+      est: null,
+      price,
+      mprice: m.price != null ? m.price : null,
+      currency: m.currency || "PLN",
+      price_src: m.price != null ? "r\u0119cznie" : m.sessions ? "sesje online \xD7 " + CS_ONLINE_RATE + " z\u0142" : "",
+      sessions: m.sessions,
+      cdate_src: "r\u0119cznie",
+      harms: 0,
+      cats: null,
+      n: 0,
+      days: 0
+    });
+  }
+  const vis = cs.filter((c) => !(ML[uid + "|" + c.created] && ML[uid + "|" + c.created].hidden)), hid = cs.filter((c) => ML[uid + "|" + c.created] && ML[uid + "|" + c.created].hidden);
+  hid.forEach((c) => {
+    c.hidden = true;
+  });
+  const all = vis.concat(ex).sort((a, b) => String(a.cstart || a.start).localeCompare(String(b.cstart || b.start)));
+  all.forEach((c, i) => {
+    c.no = i + 1;
+    c.year = String(c.start).slice(0, 4);
+    c.last = i === all.length - 1;
+  });
+  return { all, hid };
+}
+__name(csMergeExtras, "csMergeExtras");
 function csStatDaysFn(recU) {
   const S = new Set((recU || []).map((r) => r.d));
   return (cr) => {
@@ -14337,6 +14576,26 @@ function csCountry(c) {
   return M[k] || t.charAt(0).toUpperCase() + t.slice(1);
 }
 __name(csCountry, "csCountry");
+async function csResLoad(env, users) {
+  const by = {}, free = [];
+  let all = [];
+  try {
+    await ofTables(env);
+    all = ((await env.DB.prepare("SELECT id, to_email, kind, sys, days, price, currency, start_date, paid_total, status FROM course_reminders WHERE COALESCE(cancelled, 0) = 0").all()).results || []).filter((r) => !/resign|cancel|deleted/.test(String(r.status || "")));
+  } catch (e) {
+  }
+  const em = {};
+  (users || []).forEach((u) => {
+    if (u && u.email) em[String(u.email).toLowerCase().trim()] = u.id;
+  });
+  all.forEach((r) => {
+    const uid = em[String(r.to_email || "").toLowerCase().trim()];
+    if (uid) (by[uid] = by[uid] || []).push(r);
+    else free.push(r);
+  });
+  return { by, free, all };
+}
+__name(csResLoad, "csResLoad");
 async function ctTable(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_contract (uid TEXT NOT NULL, kind TEXT NOT NULL, start TEXT NOT NULL, end_date TEXT, days INTEGER, days_max INTEGER, price INTEGER, deposit INTEGER, currency TEXT, email TEXT, name TEXT, file TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, kind, start))").run();
 }
@@ -14360,9 +14619,11 @@ function csFold(x) {
 __name(csFold, "csFold");
 async function clTable(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_len (uid TEXT NOT NULL, created TEXT NOT NULL, days INTEGER, kind TEXT, note TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, created))").run();
-  try {
-    await env.DB.prepare("ALTER TABLE course_len ADD COLUMN sys TEXT").run();
-  } catch (e) {
+  for (const c of ["sys TEXT", "price INTEGER", "currency TEXT", "cstart TEXT", "cend TEXT", "dates TEXT", "sessions INTEGER", "hidden INTEGER", "extra INTEGER"]) {
+    try {
+      await env.DB.prepare("ALTER TABLE course_len ADD COLUMN " + c).run();
+    } catch (e) {
+    }
   }
 }
 __name(clTable, "clTable");
@@ -14436,7 +14697,7 @@ async function courseInfo(env, sid) {
   let vis, u, recs, sysRecs;
   try {
     vis = (await pg.query(`SELECT date, created_at, to_jsonb(vd) ->> 'additional_requirements' AS ar, (SELECT COUNT(*)::int FROM visit_record_requirements r WHERE r.visit_date_id = vd.id) AS cats FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id::text = $1`, [sid])).rows;
-    u = (await pg.query(`SELECT created_at FROM users WHERE id::text = $1`, [sid])).rows[0] || {};
+    u = (await pg.query(`SELECT created_at, email FROM users WHERE id::text = $1`, [sid])).rows[0] || {};
     recs = (await pg.query(`SELECT COALESCE(date, created_at::date)::text AS d, COUNT(*)::int AS n, SUM(CASE WHEN reviewed_at IS NOT NULL THEN 1 ELSE 0 END)::int AS rev, SUM(CASE WHEN is_correct = true THEN 1 ELSE 0 END)::int AS ok
       FROM records WHERE deleted_at IS NULL AND record_file IS NOT NULL AND user_id::text = $1 GROUP BY 1`, [sid])).rows;
     sysRecs = (await pg.query(`SELECT id::text AS id, COALESCE(date, created_at::date)::text AS d, record_file FROM records WHERE deleted_at IS NULL AND record_file ~ 's\\)?_?-[A-Za-z][A-Za-z0-9]*-[A-Za-z]' AND user_id::text = $1`, [sid])).rows;
@@ -14454,7 +14715,7 @@ async function courseInfo(env, sid) {
   await clTable(env);
   const ML = {};
   try {
-    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
       ML[r.uid + "|" + r.created] = r;
     });
   } catch (e) {
@@ -14466,7 +14727,8 @@ async function courseInfo(env, sid) {
   });
   const v = vis.map((r) => ({ date: csDay(r.date), created: csDay(r.created_at), cats: r.cats, label: csLabel(r.ar) }));
   const CT = await ctLoad(env, sid);
-  const cs = csEnrich(sid, csBuildCourses(v, u.created_at ? csDay(u.created_at) : ""), recs, sysU, ML, csStatDaysFn(recs), CT[sid]);
+  const RS = await csResLoad(env, [{ id: sid, email: u.email }]);
+  const cs = csMergeExtras(sid, csEnrich(sid, csBuildCourses(v, u.created_at ? csDay(u.created_at) : ""), recs, sysU, ML, csStatDaysFn(recs), CT[sid], RS.by[sid]), ML).all;
   return { ok: true, courses: cs.map((c) => ({
     no: c.no,
     sys: c.sys,
@@ -14479,8 +14741,21 @@ async function courseInfo(env, sid) {
     cats: c.cats,
     stay: c.stay,
     days: c.edays != null ? c.edays : c.est,
-    days_src: c.mdays != null ? "r\u0119cznie" : c.from_contract ? "umowa" : c.rule_days != null ? c.days_src : c.est != null ? "szacunek z nagra\u0144" : "",
+    days_src: c.mdays != null ? "r\u0119cznie" : c.from_contract ? c.days_src : c.rule_days != null ? c.days_src : c.est != null ? "szacunek z nagra\u0144" : "",
     contract: c.contract || null,
+    price: c.price,
+    currency: c.currency,
+    price_src: c.price_src,
+    cstart: c.cstart,
+    cend: c.cend,
+    cdate_src: c.cdate_src,
+    m_price: c.mprice,
+    m_cstart: c.mcstart,
+    m_cend: c.mcend,
+    sessions: c.sessions,
+    dates: c.dates || [],
+    dates_src: c.dates_src || "",
+    m_dates: c.mdates || null,
     kind: c.ekind,
     note: c.note || "",
     fl_from: c.fl_from,
@@ -14524,7 +14799,7 @@ async function courseStats(env, F) {
   });
   const byU0 = {}, firstT = {};
   vis.forEach((r) => {
-    (byU0[r.uid] = byU0[r.uid] || []).push({ date: csDay(r.date), created: csDay(r.created_at), cats: r.cats, label: csLabel(r.ar) });
+    (byU0[r.uid] = byU0[r.uid] || []).push({ date: csDay(r.date), created: csDay(r.created_at), cats: r.cats, label: csLabel(r.ar), tid: r.tid || "" });
     if (r.tid && !firstT[r.uid]) firstT[r.uid] = r.tid;
   });
   const tCnt = {}, cCnt = {};
@@ -14556,12 +14831,14 @@ async function courseStats(env, F) {
   await clTable(env);
   const ML = {};
   try {
-    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys FROM course_len").all()).results || []).forEach((r) => {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra FROM course_len").all()).results || []).forEach((r) => {
       ML[r.uid + "|" + r.created] = r;
     });
   } catch (e) {
   }
   const CT = await ctLoad(env);
+  const RS = await csResLoad(env, Object.values(U));
+  const hiddenC = [];
   const daySys = {};
   sysRecs.forEach((r) => {
     const f = txFileSysMood(r.record_file), s = ov[r.id] || f && f.system;
@@ -14571,7 +14848,9 @@ async function courseStats(env, F) {
   const today = csDay(Date.now()), all = [];
   for (const [uid, v] of Object.entries(byU)) {
     const acc = U[uid] && U[uid].created_at ? csDay(U[uid].created_at) : "";
-    csEnrich(uid, csBuildCourses(v, acc), dayRec[uid], daySys[uid], ML, csStatDaysFn(dayRec[uid]), CT[uid]).forEach((c) => all.push(c));
+    const mx = csMergeExtras(uid, csEnrich(uid, csBuildCourses(v, acc), dayRec[uid], daySys[uid], ML, csStatDaysFn(dayRec[uid]), CT[uid], RS.by[uid]), ML);
+    mx.all.forEach((c) => all.push(c));
+    mx.hid.forEach((c) => hiddenC.push(c));
   }
   const maxNo = {};
   all.forEach((c) => {
@@ -14732,9 +15011,9 @@ async function courseStats(env, F) {
     }
   });
   const sysYears = Object.values(sY).sort((a, b) => b.year.localeCompare(a.year)).map((o) => ({ year: o.year, basic: o.basic, basic_days: csQ(o.bdays), basic_days_sum: o.bdays.filter((x) => x != null).reduce((p, q) => p + q, 0), next: o.next, sys: o.sys, fl_days: o.fl_days, fl_known: o.fl_known, price: csQ(o.prices || []), price_n: (o.prices || []).length }));
-  const courseList = all.map((c) => {
+  const courseList = all.concat(hiddenC).map((c) => {
     const u = U[c.uid] || {};
-    return { uid: c.uid, name: ((u.first_name || "") + " " + (u.last_name || "")).trim() || u.email || c.uid, country: csCountry(u.country), no: c.no, created: c.created || c.start, end: c.end, sys: c.sys, sys_auto: c.msys ? c.sys_auto : c.sys, sys_rec: c.sys_rec, sys_rule: c.rule_sys || "", sys_src: c.sys_src || "", label: c.label || "", msys: !!c.msys, cats: c.cats, harms: c.harms, stay: c.stay || null, start: c.start, est: c.est, rule_days: c.from_contract ? c.contract.days : c.rule_days != null ? c.rule_days : null, contract: c.contract || null, days_src: c.days_src || "", rule_kind: c.rule_kind || "", fl_from: c.fl_from || "", fl_to: c.fl_to || "", days: c.mdays != null ? c.mdays : null, kind: c.kind || "", note: c.note || "" };
+    return { uid: c.uid, name: ((u.first_name || "") + " " + (u.last_name || "")).trim() || u.email || c.uid, country: csCountry(u.country), no: c.no, created: c.created || c.start, end: c.end, sys: c.sys, sys_auto: c.msys ? c.sys_auto : c.sys, tid: c.tid || "", extra: !!c.extra, hidden: !!c.hidden, sys_rec: c.sys_rec, sys_rule: c.rule_sys || "", sys_src: c.sys_src || "", label: c.label || "", msys: !!c.msys, cats: c.cats, harms: c.harms, stay: c.stay || null, start: c.start, est: c.est, rule_days: c.from_contract ? c.contract && c.contract.days != null ? c.contract.days : c.res.days : c.rule_days != null ? c.rule_days : null, contract: c.contract || null, res: c.res || null, price: c.price, currency: c.currency, price_src: c.price_src, cstart: c.cstart, cend: c.cend, cdate_src: c.cdate_src, m_price: c.mprice, m_cstart: c.mcstart, m_cend: c.mcend, sessions: c.sessions, dates: c.dates || [], dates_src: c.dates_src || "", m_dates: c.mdates || null, days_src: c.days_src || "", rule_kind: c.rule_kind || "", fl_from: c.fl_from || "", fl_to: c.fl_to || "", days: c.mdays != null ? c.mdays : null, kind: c.kind || "", note: c.note || "" };
   }).sort((a, b) => b.created.localeCompare(a.created));
   const lk = {};
   all.forEach((c) => {
@@ -14756,6 +15035,11 @@ async function courseStats(env, F) {
     courseList,
     levels,
     sysYears,
+    tnames: Object.fromEntries([...new Set(all.map((c) => c.tid).filter(Boolean))].map((t) => [t, tName(t)])),
+    resFree: (() => {
+      const usedR = new Set(all.filter((c) => c.res).map((c) => c.res.id));
+      return RS.all.filter((r) => !usedR.has(r.id)).map((r) => ({ kind: r.kind || "podstawowy", sys: r.sys || "", start: r.start_date, days: r.days, price: r.price, currency: r.currency || "PLN", paid: r.paid_total }));
+    })(),
     filter: { trainer: fT, country: fC, trainer_name: fTs.map((t) => t === "?" ? "bez trenera" : tName(t)).join(", ") },
     gapStats: Object.fromEntries(Object.entries(gapBy).map(([k, v]) => [k, csQ(v)])),
     years: Object.values(years).sort((a, b) => a.year.localeCompare(b.year)),
