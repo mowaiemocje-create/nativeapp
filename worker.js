@@ -6842,7 +6842,7 @@ var worker_default = {
               const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
               await pg.connect();
               try {
-                const u = (await pg.query(`SELECT u.country, to_jsonb(u) ->> 'city' AS city FROM users u WHERE u.id::text = $1`, [k.slice(3)])).rows[0];
+                const u = (await pg.query(`SELECT u.country, to_jsonb(u) ->> 'city' AS city FROM users u WHERE u.id = $1`, [k.slice(3)])).rows[0];
                 if (u) cur = { country: u.country ? csCountry(u.country) : "", city: u.city || "" };
               } finally {
                 try {
@@ -6863,12 +6863,18 @@ var worker_default = {
           if (!/^(ns|leg|sv):./.test(k)) return json({ error: "Z\u0142y klucz osoby" }, 400);
           const lat = b.lat === "" || b.lat == null ? null : Number(b.lat), lon = b.lon === "" || b.lon == null ? null : Number(b.lon);
           const okLL = lat != null && lon != null && isFinite(lat) && isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
-          const country = String(b.country || "").trim().slice(0, 60), city = String(b.city || "").trim().slice(0, 80);
-          if (!country && !city && !okLL) {
+          const country = String(b.country || "").trim().slice(0, 60), city = String(b.city || "").trim().slice(0, 80), street = String(b.street || "").trim().slice(0, 120), zip = String(b.zip || "").trim().slice(0, 12);
+          if (!country && !city && !street && !zip && !okLL) {
             await env.DB.prepare("DELETE FROM person_loc WHERE pkey = ?").bind(k).run();
             return json({ ok: true, cleared: k });
           }
-          await env.DB.prepare("INSERT OR REPLACE INTO person_loc (pkey, country, city, lat, lon, by_email, at) VALUES (?,?,?,?,?,?,?)").bind(k, country ? csCountry(country) : "", city, okLL ? lat : null, okLL ? lon : null, who.email, Math.floor(Date.now() / 1e3)).run();
+          if (k.startsWith("leg:")) {
+            try {
+              await env.DB.prepare("UPDATE legacy_leads SET edited = 1 WHERE id = ?").bind(Number(k.slice(4)) || 0).run();
+            } catch (e) {
+            }
+          }
+          await env.DB.prepare("INSERT OR REPLACE INTO person_loc (pkey, country, city, lat, lon, by_email, at, street, zip) VALUES (?,?,?,?,?,?,?,?,?)").bind(k, country ? csCountry(country) : "", city, okLL ? lat : null, okLL ? lon : null, who.email, Math.floor(Date.now() / 1e3), street, zip).run();
           return json({ ok: true, row: await env.DB.prepare("SELECT * FROM person_loc WHERE pkey = ?").bind(k).first() });
         }
       }
@@ -6900,7 +6906,7 @@ var worker_default = {
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
         await env.DB.prepare("CREATE TABLE IF NOT EXISTS legacy_leads (id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT, name TEXT, email TEXT, city TEXT, place TEXT, birth TEXT, consult TEXT, course TEXT, kind TEXT, ns_uid TEXT, by_email TEXT, at INTEGER)").run();
-        for (const c of ["phone", "address", "edited INTEGER", "note"]) {
+        for (const c of ["phone", "address", "edited INTEGER", "note", "merged INTEGER", "street", "zip"]) {
           try {
             await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN " + c + " TEXT").run();
           } catch (e) {
@@ -6955,7 +6961,8 @@ var worker_default = {
               uid = nameUid(r);
               if (uid) byName++;
             }
-            st.push(env.DB.prepare("INSERT INTO legacy_leads (src, name, email, city, place, birth, consult, course, kind, ns_uid, by_email, at, phone, address) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(src, String(r.name || "").slice(0, 120), em, String(r.city || "").slice(0, 80), csPlace(r.city, ""), D(r.birth), D(r.consult), D(r.course), String(r.kind || "").slice(0, 30), uid, who.email, at, String(r.phone || "").slice(0, 60), String(r.address || "").slice(0, 160)));
+            const ax = plAddrSplit(r.address_raw || r.address || ""), zip = String(r.zip || ax.zip || "").slice(0, 10), street = String(r.street != null ? r.street : ax.street || "").slice(0, 120);
+            st.push(env.DB.prepare("INSERT INTO legacy_leads (src, name, email, city, place, birth, consult, course, kind, ns_uid, by_email, at, phone, address, street, zip) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(src, String(r.name || "").slice(0, 120), em, String(r.city || "").slice(0, 80), csPlace(r.city, ""), D(r.birth), D(r.consult), D(r.course), String(r.kind || "").slice(0, 30), uid, who.email, at, String(r.phone || "").slice(0, 60), String(r.address || "").slice(0, 160), street, zip));
           }
           for (let i = 0; i < st.length; i += 80) await env.DB.batch(st.slice(i, i + 80));
           return json({ ok: true, saved: rows.length - kept, kept_edited: kept, in_ns: Object.keys(E).length + byName, by_email: Object.keys(E).length, by_name: byName });
@@ -6963,6 +6970,19 @@ var worker_default = {
         if (url.pathname.endsWith("/one") && request.method === "GET") {
           const r = await env.DB.prepare("SELECT * FROM legacy_leads WHERE id = ?").bind(Number(url.searchParams.get("id")) || 0).first();
           return r ? json({ ok: true, row: r }) : json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+        }
+        if (url.pathname.endsWith("/merge") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), id = Number(b.id) || 0, nu = String(b.ns_uid || "").trim().slice(0, 40);
+          if (!nu) return json({ error: "Brak konta w NS" }, 400);
+          const r0 = await env.DB.prepare("UPDATE legacy_leads SET ns_uid = ?, merged = 1, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(nu, who.email, Math.floor(Date.now() / 1e3), id).run();
+          return json({ ok: true, id, ns_uid: nu });
+        }
+        if (url.pathname.endsWith("/link") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), id = Number(b.id) || 0, nu = String(b.ns_uid || "").trim().slice(0, 40) || null;
+          const cur = await env.DB.prepare("SELECT id FROM legacy_leads WHERE id = ?").bind(id).first();
+          if (!cur) return json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+          await env.DB.prepare("UPDATE legacy_leads SET ns_uid = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(nu, who.email, Math.floor(Date.now() / 1e3), id).run();
+          return json({ ok: true, id, ns_uid: nu });
         }
         if (url.pathname.endsWith("/update") && request.method === "POST") {
           const b = await request.json().catch(() => ({})), id = Number(b.id) || 0, D = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "D"), S = /* @__PURE__ */ __name((x, n) => String(x == null ? "" : x).trim().slice(0, n), "S");
@@ -6990,7 +7010,8 @@ var worker_default = {
             } catch (e) {
             }
           }
-          await env.DB.prepare("UPDATE legacy_leads SET name = ?, email = ?, phone = ?, address = ?, city = ?, place = ?, birth = ?, consult = ?, course = ?, kind = ?, note = ?, ns_uid = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(S(b.name, 120), em, S(b.phone, 60), S(b.address, 160), S(b.city, 80), csPlace(S(b.city, 80), ""), D(b.birth), D(b.consult), D(b.course), S(b.kind, 30), S(b.note, 1e3), uid, who.email, Math.floor(Date.now() / 1e3), id).run();
+          const st0 = S(b.street, 120), zp0 = S(b.zip, 10), ct0 = S(b.city, 80), addrFull = st0 || zp0 ? [ct0, st0].filter(Boolean).join(" ") : S(b.address, 160);
+          await env.DB.prepare("UPDATE legacy_leads SET name = ?, email = ?, phone = ?, address = ?, city = ?, place = ?, birth = ?, consult = ?, course = ?, kind = ?, note = ?, ns_uid = ?, street = ?, zip = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(S(b.name, 120), em, S(b.phone, 60), addrFull.slice(0, 160), ct0, csPlace(ct0, ""), D(b.birth), D(b.consult), D(b.course), S(b.kind, 30), S(b.note, 1e3), uid, st0, zp0, who.email, Math.floor(Date.now() / 1e3), id).run();
           return json({ ok: true, row: await env.DB.prepare("SELECT * FROM legacy_leads WHERE id = ?").bind(id).first() });
         }
         if (request.method === "GET") {
@@ -7021,7 +7042,96 @@ var worker_default = {
         for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
         return json({ ok: true, saved: st.length });
       }
+      if (url.pathname === "/admin/course-days" && request.method === "POST") {
+        globalThis.__CL_CACHE = null;
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await clTable(env);
+        for (const c of ["gcal_ids TEXT", "res_id INTEGER"]) {
+          try {
+            await env.DB.prepare("ALTER TABLE course_len ADD COLUMN " + c).run();
+          } catch (e) {
+          }
+        }
+        const b = await request.json().catch(() => ({})), uid = String(b.uid || "").slice(0, 40);
+        if (!uid) return json({ error: "Brak kursanta" }, 400);
+        if (!who.admin) {
+          let okT = false;
+          try {
+            okT = await trainerSeesStudent(env, who.email, uid);
+          } catch (e) {
+            okT = false;
+          }
+          if (!okT) return json({ error: "To nie jest kursant z Twojej grupy" }, 403);
+        }
+        let cr = String(b.created || "");
+        if (cr && !/^(\d{4}-\d{2}-\d{2}|x\d{6,16})$/.test(cr)) return json({ error: "Z\u0142y kurs" }, 400);
+        const cur = cr ? await env.DB.prepare("SELECT * FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).first() : null;
+        if (!who.admin && cur && cur.price != null) {
+          delete b.price;
+          delete b.currency;
+        }
+        let oldG = [];
+        try {
+          oldG = JSON.parse(cur && cur.gcal_ids || "[]");
+        } catch (e) {
+          oldG = [];
+        }
+        const dropG = /* @__PURE__ */ __name(async () => {
+          for (const id of oldG) {
+            try {
+              await gcalDelete(env, id);
+            } catch (e) {
+            }
+          }
+        }, "dropG");
+        if (b.del) {
+          await dropG();
+          if (cr.startsWith("x")) await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          else if (cur) await env.DB.prepare("UPDATE course_len SET dates = NULL, cstart = NULL, cend = NULL, days = NULL, gcal_ids = NULL WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          return json({ ok: true, deleted: true });
+        }
+        const dl = [...new Set((Array.isArray(b.dates) ? b.dates : []).map(String).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)))].sort().slice(0, 40);
+        if (!dl.length) return json({ error: "Zaznacz dni kursu w kalendarzu" }, 400);
+        if (!cr) cr = "x" + Date.now();
+        const mode = b.mode === "online" ? "online" : "stacjonarny", sy = String(b.sys || "").trim().toUpperCase().slice(0, 20) || null;
+        const pr = b.price === "" || b.price == null || !isFinite(Number(b.price)) ? cur ? cur.price : null : Math.round(Number(b.price));
+        const kind = String(b.kind || "").trim() ? String(b.kind).trim().slice(0, 40) : (cur && cur.kind && !/^(stacjonarny|online)/.test(cur.kind) ? cur.kind + " \xB7 " : "") + mode;
+        const ses = b.sessions === "" || b.sessions == null || !isFinite(Number(b.sessions)) ? cur && cur.sessions || null : Math.max(0, Math.min(200, Math.round(Number(b.sessions)))) || null;
+        const note = b.note != null ? String(b.note).slice(0, 300) : cur && cur.note || "", resId = b.res_id === "" || b.res_id == null ? null : Number(b.res_id) || null;
+        let gIds = oldG, gStatus = "skipped", gErr = null, gLink = null, gCal = null, gInv = [];
+        if (b.gcal) {
+          await dropG();
+          gIds = [];
+          const runs = [];
+          dl.forEach((d) => {
+            const r = runs[runs.length - 1];
+            if (r && (new Date(d) - new Date(r[r.length - 1])) / 864e5 <= 2) r.push(d);
+            else runs.push([d]);
+          });
+          for (const r of runs) {
+            const span = Math.round((new Date(r[r.length - 1]) - new Date(r[0])) / 864e5) + 1;
+            try {
+              const g = await gcalCourseInsert(env, { kind: sy && sy !== "BASIC" ? "fluency" : "", sys: (sy || "") + (mode === "online" ? " online" : ""), student_name: String(b.name || "").slice(0, 80) + (mode === "online" ? " (online)" : ""), to_email: String(b.email || "").slice(0, 160), gcal_invite: b.invite ? 1 : 0, start_date: r[0], deposit_at: null, paid_at: null }, span, who.email);
+              gStatus = g.status;
+              if (g.status === "ok") {
+                gIds.push(g.id);
+                gLink = gLink || g.link;
+                gCal = g.cal;
+                gInv = g.invited || [];
+              } else gErr = g.error || null;
+            } catch (e) {
+              gStatus = "error";
+              gErr = String(e && e.message || e);
+            }
+          }
+        }
+        await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra, gcal_ids, res_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid, created) DO UPDATE SET days = excluded.days, kind = excluded.kind, note = excluded.note, by_email = excluded.by_email, at = excluded.at, sys = COALESCE(excluded.sys, course_len.sys), price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, sessions = excluded.sessions, hidden = 0, gcal_ids = excluded.gcal_ids, res_id = excluded.res_id").bind(uid, cr, dl.length, kind.slice(0, 40), note, who.email, Math.floor(Date.now() / 1e3), sy, pr, String(b.currency || cur && cur.currency || "PLN").slice(0, 5), dl[0], dl[dl.length - 1], JSON.stringify(dl), ses, 0, cr.startsWith("x") ? 1 : 0, gIds.length ? JSON.stringify(gIds) : null, resId).run();
+        return json({ ok: true, created: cr, gcal: gStatus, gcal_error: gErr, gcal_link: gLink, gcal_cal: gCal, gcal_invited: gInv, events: gIds.length });
+      }
       if (url.pathname === "/admin/course-len" && request.method === "POST") {
+        globalThis.__CL_CACHE = null;
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
@@ -7051,6 +7161,145 @@ var worker_default = {
         if (d != null && (!isFinite(d) || d < 0 || d > 60)) return json({ error: "Dni: 0\u201360" }, 400);
         await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET sessions = excluded.sessions, hidden = excluded.hidden, extra = excluded.extra, days = excluded.days, kind = excluded.kind, note = excluded.note, sys = excluded.sys, price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, d, String(b.kind || "").slice(0, 40), String(b.note || "").slice(0, 300), String(who.email || ""), Math.floor(Date.now() / 1e3), sy || null, pr, String(b.currency || "PLN").slice(0, 5), cs, ce, dl.length ? JSON.stringify(dl) : null, ss, b.hidden ? 1 : 0, b.extra || cr.startsWith("x") ? 1 : 0).run();
         return json({ ok: true });
+      }
+      if (url.pathname === "/admin/r2-usage" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        const fresh = url.searchParams.get("fresh") === "1", now = Date.now();
+        if (!fresh && globalThis.__R2U && now - globalThis.__R2U.at < 36e5) return json(globalThis.__R2U.d);
+        const F = {};
+        let cur, pages = 0, n = 0, bytes = 0, partial = false;
+        do {
+          const l = await env.RECORDINGS.list({ cursor: cur, limit: 1e3 });
+          pages++;
+          for (const o of l.objects || []) {
+            const top = String(o.key).split("/")[0] || "(inne)", f = F[top] || (F[top] = { n: 0, bytes: 0 });
+            f.n++;
+            f.bytes += o.size || 0;
+            n++;
+            bytes += o.size || 0;
+          }
+          cur = l.truncated ? l.cursor : null;
+          if (pages >= 200) {
+            partial = !!cur;
+            break;
+          }
+        } while (cur);
+        const d = { ok: true, n, bytes, folders: F, partial, at: now };
+        globalThis.__R2U = { at: now, d };
+        return json(d);
+      }
+      if (url.pathname === "/ui-translate" && request.method === "POST") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        try {
+          return json(await uiTranslate(env, await request.json().catch(() => ({}))));
+        } catch (e) {
+          return json({ error: String(e && e.message || e) }, 500);
+        }
+      }
+      if (url.pathname === "/admin/visibility" || url.pathname === "/admin/visibility/student") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await tsTable(env);
+        if (request.method === "POST") {
+          const b = await request.json().catch(() => ({})), t = String(b.trainer_id || "").slice(0, 40), st = String(b.student_id || "").slice(0, 40);
+          if (!t || !st) return json({ error: "Brak trenera albo kursanta" }, 400);
+          if (b.del) await env.DB.prepare("DELETE FROM trainer_students WHERE trainer_id = ? AND student_id = ?").bind(t, st).run();
+          else await env.DB.prepare("INSERT OR IGNORE INTO trainer_students (trainer_id, student_id, by_email, at) VALUES (?,?,?,?)").bind(t, st, who.email, Math.floor(Date.now() / 1e3)).run();
+          globalThis.__CL_CACHE = null;
+          return json({ ok: true });
+        }
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        let groups = [], trainers = [], sgu = [], names = {};
+        try {
+          const nc = ` /* fresh ${Date.now()}-${Math.random().toString(36).slice(2)} */`;
+          groups = (await pg.query(`SELECT g.id::text AS id, g.name, (SELECT COUNT(*)::int FROM users s WHERE s.students_group_id = g.id AND s.deleted_at IS NULL) AS n FROM students_groups g WHERE (to_jsonb(g) ->> 'deleted_at') IS NULL ORDER BY g.name` + nc)).rows;
+          sgu = (await pg.query(`SELECT students_group_id::text AS g, user_id::text AS u FROM students_groups_users` + nc)).rows;
+          trainers = (await pg.query(`SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, email, role FROM users WHERE deleted_at IS NULL AND role IS NOT NULL AND role NOT IN ('student') ORDER BY first_name, last_name`)).rows;
+          const ex = (await env.DB.prepare("SELECT trainer_id, student_id FROM trainer_students").all()).results || [];
+          const ids = [...new Set(ex.map((x) => x.student_id))];
+          if (ids.length) for (const u of (await pg.query(`SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, email, students_group_id::text AS g FROM users WHERE id::text = ANY($1::text[])`, [ids])).rows) names[u.id] = u;
+          groups.forEach((g) => {
+            g.trainers = sgu.filter((x) => x.g === g.id).map((x) => x.u);
+          });
+          return json({ ok: true, groups, trainers, extra: ex.map((x) => ({ trainer_id: x.trainer_id, student_id: x.student_id, name: (names[x.student_id] || {}).name || "", email: (names[x.student_id] || {}).email || "", group: (names[x.student_id] || {}).g || null })) });
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      }
+      if (url.pathname === "/trainer/extra-students" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await tsTable(env);
+        const me = await nsUserByEmail(env, who.email);
+        const ids = ((await env.DB.prepare("SELECT student_id FROM trainer_students WHERE trainer_id = ?").bind(String(me && me.id || "")).all()).results || []).map((x) => x.student_id);
+        if (!ids.length) return json({ ok: true, students: [] });
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          const rows = (await pg.query(`SELECT u.id::text AS id, u.first_name, u.last_name, u.email, u.phone, to_jsonb(u) ->> 'city' AS city, u.country, u.created_at, to_jsonb(u) ->> 'birthdate' AS birthdate, u.role FROM users u WHERE u.deleted_at IS NULL AND u.id::text = ANY($1::text[])`, [ids])).rows;
+          return json({ ok: true, students: rows });
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      }
+      if (url.pathname === "/course-last" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        try {
+          const now = Date.now();
+          if (!globalThis.__CL_CACHE || now - globalThis.__CL_CACHE.at > 3e5) {
+            const st = await courseStats(env, {});
+            const M2 = {};
+            for (const c of st.courseList || []) {
+              if (c.hidden || !c.uid) continue;
+              const w = String(c.dates && c.dates[0] || c.cstart || c.start || "").slice(0, 10);
+              if (!M2[c.uid] || w >= M2[c.uid].d) M2[c.uid] = { d: w, s: c.sys && c.sys !== "?" ? c.sys : "" };
+            }
+            globalThis.__CL_CACHE = { at: now, M: M2 };
+          }
+          let M = globalThis.__CL_CACHE.M;
+          if (!who.admin) {
+            const me = await nsUserByEmail(env, who.email);
+            const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+            await pg.connect();
+            let ids = [];
+            try {
+              ids = (await pg.query(`SELECT s.id::text AS id FROM users s JOIN students_groups_users sgu ON sgu.students_group_id = s.students_group_id WHERE sgu.user_id = $1`, [me && me.id])).rows.map((r) => r.id);
+            } finally {
+              try {
+                await pg.end();
+              } catch (e) {
+              }
+            }
+            try {
+              await tsTable(env);
+              for (const x of (await env.DB.prepare("SELECT student_id FROM trainer_students WHERE trainer_id = ?").bind(String(me && me.id || "")).all()).results || []) ids.push(x.student_id);
+            } catch (e) {
+            }
+            const F = {};
+            ids.forEach((id) => {
+              if (M[id]) F[id] = M[id];
+            });
+            M = F;
+          }
+          return json({ ok: true, last: M });
+        } catch (e) {
+          return json({ ok: false, error: String(e && e.message || e) }, 500);
+        }
       }
       if (url.pathname === "/admin/course-stats" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -8309,7 +8558,7 @@ async function catLimitsFor(env, sid, withToday) {
       const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
       await pg.connect();
       try {
-        const cnt = (await pg.query(`SELECT r.record_category_id::text AS cat, r.created_at FROM records r WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.created_at > now() - interval '2 days'`, [sid])).rows;
+        const cnt = (await pg.query(`SELECT r.record_category_id::text AS cat, r.created_at FROM records r WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.created_at > now() - interval '2 days'`, [sid])).rows;
         const m = {};
         cnt.forEach((x) => {
           if (wDay(new Date(x.created_at)) === today) m[x.cat] = (m[x.cat] || 0) + 1;
@@ -8490,7 +8739,7 @@ function bkTable(rows, prefer) {
 __name(bkTable, "bkTable");
 async function bkCollect(env, sid, opt) {
   opt = opt || {};
-  const F = sid ? { u: "WHERE u.id::text = $1", pu: [String(sid)], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE user_id::text = $1)", r: "AND r.user_id::text = $1", pr: [String(sid)], d: "AND d.user_id::text = $1", pd: [String(sid)] } : opt.uids ? { u: "WHERE u.id::text = ANY($1::text[])", pu: [opt.uids], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE user_id::text = ANY($1::text[]))", r: "AND r.user_id::text = ANY($1::text[])", pr: [opt.uids], d: "AND d.user_id::text = ANY($1::text[])", pd: [opt.uids] } : opt.global ? { u: "", pu: [], rr: "WHERE false", r: "AND false", pr: [], d: "AND false", pd: [] } : opt.since ? { u: "", pu: [], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE COALESCE(date, created_at::date) >= $1::date)", r: "AND COALESCE(r.date, r.created_at::date) >= $1::date", pr: [opt.since], d: "AND d.date >= $1::date", pd: [opt.since] } : { u: "", pu: [], rr: "", r: "", pr: [], d: "", pd: [] };
+  const F = sid ? { u: "WHERE u.id = $1", pu: [String(sid)], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE user_id = $1)", r: "AND r.user_id = $1", pr: [String(sid)], d: "AND d.user_id = $1", pd: [String(sid)] } : opt.uids ? { u: "WHERE u.id::text = ANY($1::text[])", pu: [opt.uids], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE user_id::text = ANY($1::text[]))", r: "AND r.user_id::text = ANY($1::text[])", pr: [opt.uids], d: "AND d.user_id::text = ANY($1::text[])", pd: [opt.uids] } : opt.global ? { u: "", pu: [], rr: "WHERE false", r: "AND false", pr: [], d: "AND false", pd: [] } : opt.since ? { u: "", pu: [], rr: "WHERE rr.record_id IN (SELECT id FROM records WHERE COALESCE(date, created_at::date) >= $1::date)", r: "AND COALESCE(r.date, r.created_at::date) >= $1::date", pr: [opt.since], d: "AND d.date >= $1::date", pd: [opt.since] } : { u: "", pu: [], rr: "", r: "", pr: [], d: "", pd: [] };
   const uset = opt.uids ? new Set(opt.uids.map(String)) : null;
   const tabs = [], pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
   await pg.connect();
@@ -9542,7 +9791,7 @@ async function pendingCorrections(env, studentId) {
        LEFT JOIN record_category_translations rc_t ON rc_t.record_category_id = rc.id AND rc_t.locale = 'pl'
        WHERE r.deleted_at IS NULL AND r.is_correct = false AND r.reviewed_at IS NOT NULL
          AND (r.updated_by_author_at IS NULL OR r.updated_by_author_at <= r.reviewed_at)
-         ${sid ? "AND r.user_id::text = $1" : ""}
+         ${sid ? "AND r.user_id = $1" : ""}
        ORDER BY r.reviewed_at ASC LIMIT 5000`,
       sid ? [sid] : []
     )).rows;
@@ -11191,9 +11440,9 @@ async function txTalkStats(env, sid) {
     recs = (await pg.query(`SELECT r.id::text AS id, COALESCE(r.date, r.created_at::date) AS d, r.review_details, r.record_file, COALESCE(rct.name, rc.name) AS category
       FROM records r LEFT JOIN record_categories rc ON rc.id = r.record_category_id
       LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'
-      WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL ORDER BY r.created_at DESC LIMIT 3000`, [String(sid)])).rows;
+      WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL ORDER BY r.created_at DESC LIMIT 3000`, [String(sid)])).rows;
     try {
-      const u = (await pg.query("SELECT first_name FROM users WHERE id::text = $1", [String(sid)])).rows[0];
+      const u = (await pg.query("SELECT first_name FROM users WHERE id = $1", [String(sid)])).rows[0];
       first = String(u && u.first_name || "").trim().toLowerCase();
     } catch (e) {
     }
@@ -11422,7 +11671,7 @@ async function txSpeechRate(env, sid) {
     recs = (await pg.query(`SELECT r.id::text AS id, COALESCE(r.date, r.created_at::date) AS d, r.review_details, r.record_file, COALESCE(rct.name, rc.name) AS category
       FROM records r LEFT JOIN record_categories rc ON rc.id = r.record_category_id
       LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'
-      WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL ORDER BY r.created_at DESC LIMIT 3000`, [String(sid)])).rows;
+      WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL ORDER BY r.created_at DESC LIMIT 3000`, [String(sid)])).rows;
   } finally {
     try {
       await pg.end();
@@ -11578,7 +11827,7 @@ async function translatorAuth(env, token, email, server) {
     const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
     await pg.connect();
     try {
-      const r = (await pg.query("SELECT first_name, last_name FROM users WHERE id::text = $1", [String(u.id)])).rows[0] || {};
+      const r = (await pg.query("SELECT first_name, last_name FROM users WHERE id = $1", [String(u.id)])).rows[0] || {};
       fn = r.first_name || "";
       ln = r.last_name || "";
     } finally {
@@ -11752,9 +12001,9 @@ async function txStudentReport(env, sid, days, extra) {
   let me = {}, own = [];
   const catSql = `LEFT JOIN record_categories rc ON rc.id = r.record_category_id LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'`;
   try {
-    me = (await pg.query("SELECT id::text AS id, first_name, last_name, country FROM users WHERE id::text = $1", [String(sid)])).rows[0] || {};
+    me = (await pg.query("SELECT id::text AS id, first_name, last_name, country FROM users WHERE id = $1", [String(sid)])).rows[0] || {};
     own = (await pg.query(`SELECT r.id::text AS id, COALESCE(r.date, r.created_at::date) AS d, r.record_file, r.review_details, COALESCE(rct.name, rc.name) AS category
-      FROM records r ${catSql} WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL
+      FROM records r ${catSql} WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.record_file IS NOT NULL
       AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date ORDER BY r.created_at`, [String(sid), from, to])).rows;
   } catch (e) {
     try {
@@ -11767,13 +12016,13 @@ async function txStudentReport(env, sid, days, extra) {
   try {
     const rv = (await pg.query(`SELECT COUNT(*) FILTER (WHERE r.reviewed_at IS NOT NULL AND COALESCE(r.review_details,'') NOT LIKE '\u{1F6AB}%')::int AS reviewed,
         COUNT(*) FILTER (WHERE r.is_correct = true AND r.reviewed_at IS NOT NULL AND COALESCE(r.review_details,'') NOT LIKE '\u{1F6AB}%')::int AS correct
-      FROM records r WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date`, [String(sid), from, to])).rows[0] || {};
+      FROM records r WHERE r.user_id = $1 AND r.deleted_at IS NULL AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date`, [String(sid), from, to])).rows[0] || {};
     const tr = (await pg.query(`SELECT DISTINCT ON (rr.record_id, COALESCE(rrc_t.name, rrc.name)) rr.record_id::text AS rid, COALESCE(rrc_t.name, rrc.name) AS name, ru.percent_mark AS pct
       FROM record_rates rr JOIN records r ON r.id = rr.record_id
       LEFT JOIN record_rate_categories rrc ON rrc.id = rr.record_rate_category_id
       LEFT JOIN record_rate_category_translations rrc_t ON rrc_t.record_rate_category_id = rrc.id AND rrc_t.locale = 'pl'
       LEFT JOIN record_rate_units ru ON ru.id = rr.record_rate_unit_id
-      WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.reviewed_at IS NOT NULL AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date LIMIT 20000`, [String(sid), from, to])).rows;
+      WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.reviewed_at IS NOT NULL AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date LIMIT 20000`, [String(sid), from, to])).rows;
     const m = {};
     for (const x of tr) {
       if (!x.name || x.pct == null) continue;
@@ -11783,7 +12032,7 @@ async function txStudentReport(env, sid, days, extra) {
       if (Number(x.pct) < 100) o.weak++;
     }
     const items = Object.values(m).map((o) => ({ name: o.name, rated: o.rated, weak: o.weak, weakPct: Math.round(o.weak * 100 / o.rated), avgPct: Math.round(o.sum / o.rated) })).sort((a, b) => b.weak - a.weak || a.avgPct - b.avgPct).slice(0, 15);
-    const cm = (await pg.query(`SELECT r.review_details AS t FROM records r WHERE r.user_id::text = $1 AND r.deleted_at IS NULL AND r.is_correct = false AND COALESCE(r.review_details,'') <> '' AND r.review_details NOT LIKE '\u{1F6AB}%'
+    const cm = (await pg.query(`SELECT r.review_details AS t FROM records r WHERE r.user_id = $1 AND r.deleted_at IS NULL AND r.is_correct = false AND COALESCE(r.review_details,'') <> '' AND r.review_details NOT LIKE '\u{1F6AB}%'
       AND COALESCE(r.date, r.created_at::date) BETWEEN $2::date AND $3::date ORDER BY r.reviewed_at DESC LIMIT 40`, [String(sid), from, to])).rows.map((x) => String(x.t || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300)).filter(Boolean);
     technique = { reviewed: Number(rv.reviewed) || 0, correct: Number(rv.correct) || 0, items, comments: cm };
   } catch (e) {
@@ -11819,7 +12068,7 @@ async function txStudentReport(env, sid, days, extra) {
   }
   let nsDiary = [];
   try {
-    nsDiary = (await pg.query(`SELECT d.date::text AS d, to_jsonb(d) AS j FROM diaries d WHERE d.user_id::text = $1 AND d.deleted_at IS NULL AND d.date BETWEEN $2::date AND $3::date ORDER BY d.date`, [String(sid), from, to])).rows;
+    nsDiary = (await pg.query(`SELECT d.date::text AS d, to_jsonb(d) AS j FROM diaries d WHERE d.user_id = $1 AND d.deleted_at IS NULL AND d.date BETWEEN $2::date AND $3::date ORDER BY d.date`, [String(sid), from, to])).rows;
   } catch (e) {
   }
   const feelName = {};
@@ -12947,7 +13196,7 @@ async function saCompare(env, sid, limit) {
            WHERE rr.record_id = r.id AND ru.percent_mark < 100) AS weak
         FROM records r LEFT JOIN record_categories rc ON rc.id = r.record_category_id
         LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'
-        WHERE r.id::text = ANY($1::text[]) AND r.user_id::text = $2`, [ids, String(sid)])).rows) rec[r.id] = r;
+        WHERE r.id::text = ANY($1::text[]) AND r.user_id = $2`, [ids, String(sid)])).rows) rec[r.id] = r;
     } finally {
       try {
         await pg.end();
@@ -12996,7 +13245,7 @@ async function saReadiness(env, sid) {
   await pg.connect();
   try {
     const r = (await pg.query(`SELECT COUNT(*)::int AS rev, COUNT(*) FILTER (WHERE is_correct = true)::int AS ok FROM records
-      WHERE user_id::text = $1 AND deleted_at IS NULL AND reviewed_at IS NOT NULL AND COALESCE(review_details,'') NOT LIKE '\u{1F6AB}%' AND COALESCE(date, created_at::date) >= (CURRENT_DATE - 14)`, [String(sid)])).rows[0] || {};
+      WHERE user_id = $1 AND deleted_at IS NULL AND reviewed_at IS NOT NULL AND COALESCE(review_details,'') NOT LIKE '\u{1F6AB}%' AND COALESCE(date, created_at::date) >= (CURRENT_DATE - 14)`, [String(sid)])).rows[0] || {};
     const pct = r.rev ? Math.round(r.ok * 100 / r.rev) : null;
     return { reviewed_14d: r.rev || 0, correct_14d: r.ok || 0, correct_pct_14d: pct, ready: (r.rev || 0) >= 15 && pct >= 85 };
   } finally {
@@ -13027,7 +13276,7 @@ async function handleSelfAssess(request, env, url) {
     await pg.connect();
     let own = null;
     try {
-      own = (await pg.query(`SELECT user_id::text AS uid FROM records WHERE id::text = $1`, [rid])).rows[0];
+      own = (await pg.query(`SELECT user_id::text AS uid FROM records WHERE id = $1`, [rid])).rows[0];
     } finally {
       try {
         await pg.end();
@@ -13438,10 +13687,10 @@ async function scCreate(env, b, who, nsToken, nsEmail, nsServer) {
   try {
     r = (await pg.query(`SELECT r.id::text AS id, r.user_id::text AS uid, r.record_file, COALESCE(rct.name, rc.name) AS category, u.first_name, u.city, ${TX_PATH_SQL_COLS}
       FROM records r LEFT JOIN users u ON u.id = r.user_id LEFT JOIN record_categories rc ON rc.id = r.record_category_id
-      LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl' WHERE r.id::text = $1`, [rid])).rows[0];
+      LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl' WHERE r.id = $1`, [rid])).rows[0];
   } catch (e) {
     r = (await pg.query(`SELECT r.id::text AS id, r.user_id::text AS uid, r.record_file, COALESCE(rct.name, rc.name) AS category, u.first_name, ${TX_PATH_SQL_COLS} FROM records r LEFT JOIN users u ON u.id = r.user_id
-      LEFT JOIN record_categories rc ON rc.id = r.record_category_id LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl' WHERE r.id::text = $1`, [rid])).rows[0];
+      LEFT JOIN record_categories rc ON rc.id = r.record_category_id LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl' WHERE r.id = $1`, [rid])).rows[0];
   } finally {
     try {
       await pg.end();
@@ -14450,7 +14699,7 @@ async function techniqueStats(env, sid, from, to) {
   const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
   await pg.connect();
   try {
-    const W = `r.deleted_at IS NULL AND r.reviewed_at IS NOT NULL AND COALESCE(r.review_details,'') NOT LIKE '\u{1F6AB}%' AND COALESCE(r.date, r.created_at::date) BETWEEN $1::date AND $2::date` + (sid ? " AND r.user_id::text = $3" : "");
+    const W = `r.deleted_at IS NULL AND r.reviewed_at IS NOT NULL AND COALESCE(r.review_details,'') NOT LIKE '\u{1F6AB}%' AND COALESCE(r.date, r.created_at::date) BETWEEN $1::date AND $2::date` + (sid ? " AND r.user_id = $3" : "");
     const P = sid ? [from, to, String(sid)] : [from, to];
     const rv = (await pg.query(`SELECT COUNT(*)::int AS reviewed, COUNT(*) FILTER (WHERE r.is_correct = true)::int AS correct FROM records r WHERE ${W}`, P)).rows[0] || {};
     const rows = (await pg.query(`SELECT COALESCE(rrc_t.name, rrc.name) AS name, COUNT(DISTINCT rr.record_id)::int AS rated,
@@ -14840,7 +15089,7 @@ async function csResLoad(env, users) {
   let all = [];
   try {
     await ofTables(env);
-    all = ((await env.DB.prepare("SELECT id, to_email, kind, sys, days, price, currency, start_date, paid_total, status FROM course_reminders WHERE COALESCE(cancelled, 0) = 0").all()).results || []).filter((r) => !/resign|cancel|deleted/.test(String(r.status || "")));
+    all = ((await env.DB.prepare("SELECT id, to_email, kind, sys, days, price, currency, start_date, paid_total, status FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND (deposit_at IS NOT NULL OR paid_at IS NOT NULL OR COALESCE(paid_total, 0) > 0)").all()).results || []).filter((r) => !/resign|cancel|deleted/.test(String(r.status || "")));
   } catch (e) {
   }
   const em = {};
@@ -14972,6 +15221,68 @@ function csPlace(city, country) {
 }
 __name(csPlace, "csPlace");
 var PL_GAZ = null;
+function plAddrSplit(x) {
+  const s0 = String(x || "").replace(/\s+/g, " ").trim();
+  if (!s0) return { city: "", street: "", full: "" };
+  let city = "", street = "";
+  const m = s0.match(/(\d{2}-\d{3})\s*([^,;\d]+?)\s*(?=[,;]|$)/);
+  const m2 = !m && s0.match(/(?:^|[,;]\s*)([^,;\d]+?)\s+(\d{2}-\d{3})\s*(?=[,;]|$)/);
+  if (m) {
+    city = m[2].trim();
+    street = s0.replace(m[0], "").replace(/^[\s,;]+|[\s,;]+$/g, "").replace(/\s*[,;]\s*[,;]\s*/g, ", ");
+  } else if (m2) {
+    city = m2[1].trim();
+    street = s0.replace(m2[0], "").replace(/^[\s,;]+|[\s,;]+$/g, "").replace(/\s*[,;]\s*[,;]\s*/g, ", ");
+  } else {
+    const seg = s0.split(/[,;]/).map((t) => t.trim()).filter(Boolean);
+    if (seg.length > 1 && /\d/.test(seg[0])) {
+      const c = seg.slice(1).find((t) => !/\d/.test(t));
+      if (c) {
+        city = c;
+        street = seg.filter((t) => t !== c).join(", ");
+      } else {
+        city = seg[seg.length - 1].replace(/\d{2}-\d{3}/, "").trim();
+        street = seg.slice(0, -1).join(", ");
+      }
+    } else {
+      const first = seg[0].replace(/\d{2}-\d{3}/, "").trim();
+      street = seg.slice(1).join(", ");
+      const mm = /\d/.test(first) && (first.match(/^(.+?)\s+((?:ul|al|os|oś|pl)\.?\s.*)$/i) || first.match(/^(\D+?)\s+(\S*\d.*)$/));
+      if (mm) {
+        city = mm[1].trim();
+        street = mm[2].trim() + (street ? ", " + street : "");
+      } else city = first;
+    }
+  }
+  city = city.replace(/^(ul\.|ulica|m\.|miasto|gm\.)\s+/i, "").trim();
+  const zm = s0.match(/\b(\d{2})\s?-\s?(\d{3})\b/), zip = zm ? zm[1] + "-" + zm[2] : "";
+  street = street.replace(/\d{2}-\d{3}/, "").replace(/^[\s,;]+|[\s,;]+$/g, "").trim();
+  return { city, street, zip, full: (city + (street ? " " + street : "")).trim() };
+}
+__name(plAddrSplit, "plAddrSplit");
+async function legAddrFix(env) {
+  try {
+    if (await appSettingGet(env, "leg_addr_fix3") === "1") return;
+    await appSettingSet(env, "leg_addr_fix3", "1");
+    for (const c of ["street", "zip"]) {
+      try {
+        await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN " + c + " TEXT").run();
+      } catch (e) {
+      }
+    }
+    const rows = (await env.DB.prepare("SELECT id, city, address FROM legacy_leads").all()).results || [], st = [];
+    for (const r of rows) {
+      const src = r.address || r.city || "";
+      if (!/\d/.test(String(r.city || "")) && !/\d{2}-\d{3}/.test(src)) continue;
+      const a = plAddrSplit(src);
+      if (!a.city) continue;
+      st.push(env.DB.prepare("UPDATE legacy_leads SET city = ?, place = ?, address = ?, street = COALESCE(NULLIF(street, ''), ?), zip = COALESCE(NULLIF(zip, ''), ?) WHERE id = ?").bind(a.city.slice(0, 80), csPlace(a.city, ""), (a.street ? a.full : r.address || "").slice(0, 160), a.street.slice(0, 120), a.zip || null, r.id));
+    }
+    for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+  } catch (e) {
+  }
+}
+__name(legAddrFix, "legAddrFix");
 function plGeo(city) {
   if (!PL_GAZ) {
     PL_GAZ = {};
@@ -15010,6 +15321,7 @@ async function svRowsEdited(env, links) {
 }
 __name(svRowsEdited, "svRowsEdited");
 async function peopleAll(env, full) {
+  await legAddrFix(env);
   const P = [], byEm = {}, get = /* @__PURE__ */ __name((em) => em && byEm[em] || null, "get"), D10 = /* @__PURE__ */ __name((x) => String(x || "").slice(0, 10), "D10");
   const put = /* @__PURE__ */ __name((em, o) => {
     let p = get(em);
@@ -15018,7 +15330,7 @@ async function peopleAll(env, full) {
       P.push(p);
       if (em) byEm[em] = p;
     }
-    for (const k of ["name", "phone", "address", "city", "country", "birth", "note"]) if (!p[k] && o[k]) p[k] = String(o[k]).trim();
+    for (const k of ["name", "phone", "address", "city", "country", "birth", "note", "street", "zip"]) if (!p[k] && o[k]) p[k] = String(o[k]).trim();
     if (o.first && (!p.first || o.first < p.first)) p.first = o.first;
     if (o.kursant) p.kursant = 1;
     if (o.ns_id && !p.ns_id) p.ns_id = o.ns_id;
@@ -15088,9 +15400,13 @@ async function peopleAll(env, full) {
     }
   }
   try {
-    for (const r of (await env.DB.prepare("SELECT * FROM legacy_leads").all()).results || []) {
+    await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN merged INTEGER").run();
+  } catch (e) {
+  }
+  try {
+    for (const r of (await env.DB.prepare("SELECT * FROM legacy_leads WHERE COALESCE(merged, 0) = 0").all()).results || []) {
       const u = r.ns_uid && NS[r.ns_uid];
-      const pp = put(u ? u.email : r.email, { birth: r.birth, note: r.note, name: r.name, phone: r.phone, address: r.address, city: r.city, first: r.consult || r.course || "", kursant: !!r.course, course: r.course || "", src: "stara baza" });
+      const pp = put(u ? u.email : r.email, { street: r.street, zip: r.zip, birth: r.birth, note: r.note, name: r.name, phone: r.phone, address: r.address, city: r.city, first: r.consult || r.course || "", kursant: !!r.course, course: r.course || "", src: "stara baza" });
       if (!pp.leg_id) pp.leg_id = r.id;
       if (r.course) {
         pp.leg_course = r.course;
@@ -15109,6 +15425,8 @@ async function peopleAll(env, full) {
       if (!o) continue;
       if (o.country) p.country = o.country;
       if (o.city) p.city = o.city;
+      if (o.street) p.street = o.street;
+      if (o.zip) p.zip = o.zip;
       if (o.lat != null) {
         p.lat = o.lat;
         p.lon = o.lon;
@@ -15116,6 +15434,14 @@ async function peopleAll(env, full) {
     }
   } catch (e) {
   }
+  P.forEach((p) => {
+    if ((!p.street || !p.zip) && (p.address || /\d/.test(p.city || ""))) {
+      const a = plAddrSplit(p.address || p.city);
+      if (!p.street && a.street) p.street = a.street;
+      if (!p.zip && a.zip) p.zip = a.zip;
+      if (/\d/.test(p.city || "") && a.city) p.city = a.city;
+    }
+  });
   P.forEach((p) => {
     delete p._svd;
   });
@@ -15169,11 +15495,42 @@ var PM_CCN = (() => {
   o.gb = "Wielka Brytania";
   return o;
 })();
+async function tsTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS trainer_students (trainer_id TEXT NOT NULL, student_id TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (trainer_id, student_id))").run();
+}
+__name(tsTable, "tsTable");
+async function trainerSeesStudent(env, trainerEmail, sid) {
+  const me = await nsUserByEmail(env, trainerEmail);
+  if (!me || !me.id) return false;
+  try {
+    await tsTable(env);
+    if (await env.DB.prepare("SELECT 1 FROM trainer_students WHERE trainer_id = ? AND student_id = ?").bind(String(me.id), String(sid)).first()) return true;
+  } catch (e) {
+  }
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  try {
+    return !!(await pg.query(`SELECT 1 FROM users s JOIN students_groups_users sgu ON sgu.students_group_id = s.students_group_id WHERE s.id = $1 AND sgu.user_id = $2 LIMIT 1`, [sid, me.id])).rows.length;
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+}
+__name(trainerSeesStudent, "trainerSeesStudent");
 async function plocTable(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS person_loc (pkey TEXT PRIMARY KEY, country TEXT, city TEXT, lat REAL, lon REAL, by_email TEXT, at INTEGER)").run();
+  for (const c of ["street", "zip"]) {
+    try {
+      await env.DB.prepare("ALTER TABLE person_loc ADD COLUMN " + c + " TEXT").run();
+    } catch (e) {
+    }
+  }
 }
 __name(plocTable, "plocTable");
 async function peopleMap(env, ctx) {
+  await legAddrFix(env);
   const PL = {};
   try {
     await plocTable(env);
@@ -15211,7 +15568,9 @@ async function peopleMap(env, ctx) {
       return;
     }
     const kr = o.country && o.country !== "?" ? csCountry(o.country) : "Polska", isPl = kr === "Polska", cc = (PM_CC[kr] || [])[0];
-    const city = String(o.city || "").split(/[,(]/)[0].replace(/\d{2}-\d{3}/, "").trim().slice(0, 60), base = { k: o.k ? 1 : 0, y: o.y || "", a: o.a == null ? null : o.a, s: o.s, kr };
+    const asp = plAddrSplit(/\d/.test(String(o.city || "")) || !o.city ? o.city || o.adr || "" : o.city);
+    if (!o.adr && asp.street) o.adr = asp.full;
+    const city = String(asp.city || "").split(/[(]/)[0].trim().slice(0, 60), base = { k: o.k ? 1 : 0, y: o.y || "", a: o.a == null ? null : o.a, s: o.s, kr };
     let g = isPl ? plGeo(city) : null, ap = 0, gk = null;
     let krx = kr;
     const q = city ? cc ? { cc, q: city } : { cc: "", q: city + ", " + kr } : !isPl && !cc ? { cc: "", q: kr } : null;
@@ -15236,7 +15595,8 @@ async function peopleMap(env, ctx) {
     const adr = String(o.adr || "").replace(/\s+/g, " ").trim();
     if (adr && /\d/.test(adr.replace(/^\d{2}-\d{3}/, "")) && /[a-ząćęłńóśźż]{3}/i.test(adr)) {
       const acc = (PM_CC[krx] || PM_CC[kr] || [])[0] || "";
-      const aq = adr.replace(/(\d+[a-z]?)\s*\/\s*\d+[a-z]?/gi, "$1").replace(/\b(m\.|lok\.|mieszk\.)\s*\d+/gi, "").trim(), key = "a|" + (acc || "xx") + "|" + plFold(aq);
+      const apx = plAddrSplit(adr), aq0 = apx.city && apx.street ? apx.street + ", " + apx.city : adr;
+      const aq = aq0.replace(/(\d+[a-z]?)\s*\/\s*\d+[a-z]?/gi, "$1").replace(/\b(m\.|lok\.|mieszk\.)\s*\d+/gi, "").trim(), key = "a|" + (acc || "xx") + "|" + plFold(aq);
       if (GC[key]) {
         g = GC[key];
         ap = 0;
@@ -15332,7 +15692,11 @@ async function peopleMap(env, ctx) {
   });
   leads.forEach((d) => add({ pk: d.pk, adr: d.adr, n: d.n, e: d.e, t: d.t, city: d.city, country: d.country, k: false, y: d.y, a: ageAt(d.birth, d.y ? d.y + "-07-01" : ""), s: "ankieta" }));
   try {
-    for (const r of (await env.DB.prepare("SELECT * FROM legacy_leads").all()).results || []) {
+    await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN merged INTEGER").run();
+  } catch (e) {
+  }
+  try {
+    for (const r of (await env.DB.prepare("SELECT * FROM legacy_leads WHERE COALESCE(merged, 0) = 0").all()).results || []) {
       if (r.ns_uid && NS[r.ns_uid]) continue;
       const d = r.course || r.consult || "";
       add({ pk: "leg:" + r.id, lid: r.id, adr: r.address, n: r.name, e: r.email, t: r.phone, city: r.city, country: "", k: !!r.course, y: d.slice(0, 4), a: ageAt(r.birth, d), s: "stara baza" });
@@ -15396,11 +15760,11 @@ async function courseInfo(env, sid) {
   await pg.connect();
   let vis, u, recs, sysRecs;
   try {
-    vis = (await pg.query(`SELECT date, created_at, to_jsonb(vd) ->> 'additional_requirements' AS ar, (SELECT COUNT(*)::int FROM visit_record_requirements r WHERE r.visit_date_id = vd.id) AS cats FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id::text = $1`, [sid])).rows;
-    u = (await pg.query(`SELECT created_at, email FROM users WHERE id::text = $1`, [sid])).rows[0] || {};
+    vis = (await pg.query(`SELECT date, created_at, to_jsonb(vd) ->> 'additional_requirements' AS ar, (SELECT COUNT(*)::int FROM visit_record_requirements r WHERE r.visit_date_id = vd.id) AS cats FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id = $1`, [sid])).rows;
+    u = (await pg.query(`SELECT created_at, email FROM users WHERE id = $1`, [sid])).rows[0] || {};
     recs = (await pg.query(`SELECT COALESCE(date, created_at::date)::text AS d, COUNT(*)::int AS n, SUM(CASE WHEN reviewed_at IS NOT NULL THEN 1 ELSE 0 END)::int AS rev, SUM(CASE WHEN is_correct = true THEN 1 ELSE 0 END)::int AS ok
-      FROM records WHERE deleted_at IS NULL AND record_file IS NOT NULL AND user_id::text = $1 GROUP BY 1`, [sid])).rows;
-    sysRecs = (await pg.query(`SELECT id::text AS id, COALESCE(date, created_at::date)::text AS d, record_file FROM records WHERE deleted_at IS NULL AND record_file ~ 's\\)?_?-[A-Za-z][A-Za-z0-9]*-[A-Za-z]' AND user_id::text = $1`, [sid])).rows;
+      FROM records WHERE deleted_at IS NULL AND record_file IS NOT NULL AND user_id = $1 GROUP BY 1`, [sid])).rows;
+    sysRecs = (await pg.query(`SELECT id::text AS id, COALESCE(date, created_at::date)::text AS d, record_file FROM records WHERE deleted_at IS NULL AND record_file ~ 's\\)?_?-[A-Za-z][A-Za-z0-9]*-[A-Za-z]' AND user_id = $1`, [sid])).rows;
   } finally {
     try {
       await pg.end();
@@ -15418,6 +15782,10 @@ async function courseInfo(env, sid) {
     ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
       ML[r.uid + "|" + r.created] = r;
     });
+  } catch (e) {
+  }
+  try {
+    for (const r of (await env.DB.prepare("SELECT created, res_id FROM course_len WHERE uid = ? AND res_id IS NOT NULL").bind(sid).all()).results || []) if (ML[sid + "|" + r.created]) ML[sid + "|" + r.created].res_id = r.res_id;
   } catch (e) {
   }
   const sysU = [];
@@ -15463,7 +15831,10 @@ async function courseInfo(env, sid) {
     last: c.last,
     m_days: c.mdays != null ? c.mdays : null,
     m_kind: c.kind || "",
-    m_sys: c.msys ? c.sys : ""
+    m_sys: c.msys ? c.sys : "",
+    hidden: !!c.hidden,
+    extra: !!c.extra,
+    res_id: (ML[sid + "|" + c.created] || {}).res_id || null
   })) };
 }
 __name(courseInfo, "courseInfo");
@@ -16349,6 +16720,7 @@ async function ofTables(env) {
     "lang TEXT",
     // 💳 płatność za kurs, ⏰ godzina startu, 📅 zmiany terminu, ❌ rezygnacja/odwołanie, 🗒 historia zdarzeń (JSON)
     "start_time TEXT",
+    "gcal_invite INTEGER",
     "price INTEGER",
     "deposit INTEGER",
     "currency TEXT",
@@ -16441,6 +16813,62 @@ var OF_TR_CLIENT = { sk: "ze S\u0142owacji", cs: "z Czech", en: "angloj\u0119zyc
 var OF_TR_NOTH = { sk: "\u201Eterapia\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D", cs: "\u201Eterapie\u201D, \u201Eterapeutick\xFD\u201D, \u201Eterapeut\u201D", en: "\u201Etherapy\u201D, \u201Etherapeutic\u201D, \u201Etherapist\u201D", fr: "\u201Eth\xE9rapie\u201D, \u201Eth\xE9rapeutique\u201D, \u201Eth\xE9rapeute\u201D", de: "\u201ETherapie\u201D, \u201Etherapeutisch\u201D, \u201ETherapeut\u201D" };
 var OF_TR_ALT = { sk: "\u201Etr\xE9ning\u201D, \u201Ekurz\u201D, \u201E\u0161pecialista\u201D", cs: "\u201Etr\xE9nink\u201D, \u201Ekurz\u201D, \u201Especialista\u201D", en: "\u201Etraining\u201D, \u201Ecourse\u201D, \u201Etrainer\u201D", fr: "\u201Eentra\xEEnement\u201D, \u201Ecours\u201D, \u201Eformateur\u201D", de: "\u201ETraining\u201D, \u201EKurs\u201D, \u201ETrainer\u201D" };
 var OF_TR_POL = { sk: "(forma \u201EVy\u201D, np. \u201EV\xE1\u017Een\xE1 pani \u2026\u201D, \u201EV\xE1\u017Een\xFD p\xE1n \u2026\u201D)", cs: "(forma \u201EVy\u201D, np. \u201EV\xE1\u017Een\xE1 pan\xED \u2026\u201D, \u201EV\xE1\u017Een\xFD pane \u2026\u201D)", en: "(np. \u201EDear Mrs \u2026\u201D, \u201EDear Mr \u2026\u201D)", fr: "(forma \u201Evous\u201D, np. \u201EMadame \u2026\u201D, \u201EMonsieur \u2026\u201D)", de: "(forma \u201ESie\u201D, np. \u201ESehr geehrte Frau \u2026\u201D, \u201ESehr geehrter Herr \u2026\u201D)" };
+async function uiTranslate(env, b) {
+  const lang = String(b.lang || "");
+  if (!/^(en|cs|sk)$/.test(lang)) return { ok: false, error: "J\u0119zyk: en, cs, sk" };
+  const texts = (Array.isArray(b.texts) ? b.texts : []).slice(0, 80).map((x) => String(x == null ? "" : x).slice(0, 400));
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS ui_tr (h TEXT PRIMARY KEY, lang TEXT, src TEXT, out TEXT, at INTEGER)").run();
+  const keys = await Promise.all(texts.map((t) => ofTrKey("ui:" + lang, t))), out = new Array(texts.length).fill(null), todo = [];
+  for (let i = 0; i < texts.length; i++) {
+    const r = await env.DB.prepare("SELECT out FROM ui_tr WHERE h = ?").bind(keys[i]).first();
+    if (r && r.out != null) out[i] = r.out;
+    else todo.push(i);
+  }
+  if (todo.length) {
+    const L = { en: "angielski", cs: "czeski", sk: "s\u0142owacki" }[lang];
+    const sys = `T\u0142umaczysz teksty interfejsu panelu trenera szko\u0142y Nowa Mowa (aplikacja do nauki p\u0142ynnej mowy) z polskiego na ${L}.
+Zasady:
+- Dostajesz tablic\u0119 JSON z kr\xF3tkimi tekstami (przyciski, nag\u0142\xF3wki, podpowiedzi, komunikaty). Zwr\xF3\u0107 WY\u0141\u0104CZNIE tablic\u0119 JSON z t\u0142umaczeniami: tyle samo element\xF3w, ta sama kolejno\u015B\u0107.
+- Zachowaj emoji, liczby, daty, znaki interpunkcyjne, spacje na pocz\u0105tku i ko\u0144cu, nazwy system\xF3w (BASIC, U1, U1K, FIX, K1, K2, FULL, Refresh), skr\xF3ty (NS, PDF, CSV) i nazwy w\u0142asne (Nowa Mowa, New Speech).
+- Imiona, nazwiska, nazwy miejscowo\u015Bci i adresy zostaw bez zmian. Je\u015Bli tekst nie jest po polsku albo jest tylko nazw\u0105 \u2014 zwr\xF3\u0107 go bez zmian.
+- Styl kr\xF3tki, naturalny, jak w aplikacji. \u201Ekursant\u201D = klient/uczestnik kursu (en: student, cs: klient, sk: klient); \u201Etrener\u201D = trainer (cs/sk: tren\xE9r).
+- Nigdy nie u\u017Cywaj s\u0142\xF3w ${OF_TR_NOTH[lang]} \u2014 zamiast nich ${OF_TR_ALT[lang]}.`;
+    const parts = [];
+    let cur = [];
+    for (const i of todo) {
+      if (cur.length >= 40) {
+        parts.push(cur);
+        cur = [];
+      }
+      cur.push(i);
+    }
+    if (cur.length) parts.push(cur);
+    for (const part of parts) {
+      const src = part.map((i) => texts[i]);
+      let arr = null;
+      for (let a = 0; a < 2 && !arr; a++) {
+        try {
+          const txt = await txLlm(env, sys, JSON.stringify(src), Math.min(6e3, 300 + src.join("").length * 3));
+          const x = txt.indexOf("["), z = txt.lastIndexOf("]");
+          const j = JSON.parse(txt.slice(x, z + 1));
+          if (Array.isArray(j) && j.length === src.length) arr = j.map((v) => String(v == null ? "" : v));
+        } catch (e) {
+        }
+      }
+      if (!arr) continue;
+      for (let k = 0; k < part.length; k++) {
+        const i = part[k];
+        out[i] = arr[k];
+        try {
+          await env.DB.prepare("INSERT OR REPLACE INTO ui_tr (h, lang, src, out, at) VALUES (?,?,?,?,?)").bind(keys[i], lang, texts[i], arr[k], Math.floor(Date.now() / 1e3)).run();
+        } catch (e) {
+        }
+      }
+    }
+  }
+  return { ok: true, out };
+}
+__name(uiTranslate, "uiTranslate");
 async function ofTrKey(lang, t) {
   const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(lang + "" + t));
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -17306,6 +17734,12 @@ async function ofFluencySend(env, b, who) {
     const r = await env.DB.prepare("INSERT INTO course_reminders (" + keys.join(", ") + ") VALUES (" + keys.map(() => "?").join(", ") + ")").bind(...keys.map((k) => f[k])).run();
     id = r.meta && r.meta.last_row_id;
   }
+  if (b.gcal && b.gcal_invite != null) {
+    try {
+      await env.DB.prepare("UPDATE course_reminders SET gcal_invite = ? WHERE id = ?").bind(b.gcal_invite ? 1 : 0, id).run();
+    } catch (e) {
+    }
+  }
   const gcal = await ofFluGcalSync(env, id, old, !!b.gcal, by);
   return { ok: true, id, mailed, subject, gcal, pick_url: x.pick_url, wa: ofFluencyWa(x) };
 }
@@ -18001,9 +18435,11 @@ async function ofLifecycle(env, r, act, b, who, now) {
     } else {
       if (!ymdOk(r.start_date)) return { ok: false, error: "Najpierw ustal termin kursu \u2014 bez daty nie da si\u0119 doda\u0107 do kalendarza" };
       const days = Math.max(1, Math.min(14, parseInt(b.days, 10) || r.gcal_days || r.days || 5)), tm = tmOk(b.time) || r.start_time || null;
-      const g = await gcalCourseInsert(env, Object.assign({}, r, { start_time: tm }), days, by);
+      const inv = b.invite != null ? b.invite ? 1 : 0 : r.gcal_invite ? 1 : 0;
+      const g = await gcalCourseInsert(env, Object.assign({}, r, { start_time: tm, gcal_invite: inv }, /@/.test(String(b.invite_email || "")) ? { to_email: String(b.invite_email).trim().slice(0, 160) } : {}), days, by);
+      b.__g = g;
       if (g.status !== "ok") return { ok: false, error: g.status === "not_configured" ? "Kalendarz Google nie jest skonfigurowany na serwerze" : "Kalendarz Google: " + (g.error || "b\u0142\u0105d") };
-      upd = { gcal_event_id: g.id, gcal_days: days, gcal_by: by };
+      upd = { gcal_event_id: g.id, gcal_days: days, gcal_by: by, gcal_invite: inv };
       if (tm && tm !== r.start_time) upd.start_time = tm;
       ev.push({ t: now, a: "gcal", v: days + " dni" + (tm ? " od " + tm : ""), by });
     }
@@ -18034,7 +18470,7 @@ async function ofLifecycle(env, r, act, b, who, now) {
     mailed = !!s.ok;
     if (!s.ok) mail_error = s.error || "nie wys\u0142ano";
   }
-  return { ok: true, id: r.id, mailed, mail_error, start_date: x.start_date, send_on: ofAddDays(x.start_date, -7) };
+  return { ok: true, id: r.id, mailed, mail_error, start_date: x.start_date, send_on: ofAddDays(x.start_date, -7), gcal_link: b.__g && b.__g.link || null, gcal_cal: b.__g && b.__g.cal || null, gcal_invited: b.__g && b.__g.invited || null };
 }
 __name(ofLifecycle, "ofLifecycle");
 function ofCourseInfoHtml(start, lang, r) {
@@ -18095,6 +18531,7 @@ async function ofReminderTick(env) {
     for (const r of rows) {
       if (r.status === "resigned" || r.status === "cancelled_school") continue;
       if (!r.auto_armed) continue;
+      if (!r.deposit_at && !r.paid_at && !(Number(r.paid_total) > 0)) continue;
       if (ofAddDays(r.start_date, -7) > today) continue;
       const res = await ofSendCourseInfo(env, r);
       if (!res.ok) break;
@@ -20338,7 +20775,7 @@ async function svForStudent(env, sid) {
     await pg.connect();
     let em = null;
     try {
-      em = ((await pg.query("SELECT LOWER(email) AS e FROM users WHERE id::text = $1", [String(sid)])).rows[0] || {}).e;
+      em = ((await pg.query("SELECT LOWER(email) AS e FROM users WHERE id = $1", [String(sid)])).rows[0] || {}).e;
     } finally {
       try {
         await pg.end();
@@ -20471,7 +20908,7 @@ async function txRecordInfo(env, rid) {
     const r = await pg.query(`SELECT u.country, u.id::text AS uid, u.first_name AS fn, u.last_name AS ln, r.record_file, COALESCE(rct.name, rc.name) AS category, ${TX_PATH_SQL_COLS} FROM records r LEFT JOIN users u ON u.id = r.user_id
       LEFT JOIN record_categories rc ON rc.id = r.record_category_id
       LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'
-      WHERE r.id::text = $1`, [String(rid)]);
+      WHERE r.id = $1`, [String(rid)]);
     const x = r.rows[0] || {};
     return {
       lang: txLangForCountry(x.country),
@@ -21224,7 +21661,7 @@ async function handleTranscriptsDayMonolog(request, env, url) {
       LEFT JOIN users u ON u.id = r.user_id
       LEFT JOIN record_categories rc ON rc.id = r.record_category_id
       LEFT JOIN record_category_translations rct ON rct.record_category_id = rc.id AND rct.locale = 'pl'
-      WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL AND r.user_id::text = $1
+      WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL AND r.user_id = $1
         AND COALESCE(r.date, r.created_at::date) = $2::date
       ORDER BY r.created_at`, [sid, date])).rows.filter((r) => txIsMonolog(r.category));
   } finally {
@@ -21327,7 +21764,7 @@ async function handleTranscriptsCorpus(request, env, url) {
        WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL
          AND COALESCE(r.date, r.created_at::date) >= COALESCE($1::date, '2000-01-01'::date)
          AND COALESCE(r.date, r.created_at::date) <= COALESCE($2::date, '2100-01-01'::date)
-         AND ($4::text IS NULL OR r.user_id::text = $4::text)
+         AND ($4::text IS NULL OR r.user_id = $4::text)
          AND ($3::text IS NULL OR r.user_id IN (SELECT s.id FROM users s
                JOIN students_groups_users sgu ON sgu.students_group_id = s.students_group_id
                JOIN users t ON t.id = sgu.user_id WHERE LOWER(t.email) = LOWER($3::text)))
@@ -22073,7 +22510,7 @@ Telefon trenera: ${row.trainer_phone || "\u2014"}`;
   });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || !d.id) return { status: "error", error: d && d.error && d.error.message || "HTTP " + r.status };
-  return { status: "ok", id: d.id, invited, student_invited: !!(row.student_email && invited.indexOf(String(row.student_email).toLowerCase()) !== -1) };
+  return { status: "ok", id: d.id, link: d.htmlLink || null, cal: d.organizer && d.organizer.email || gcalCalendarId(env, auth.mode), invited, student_invited: !!(row.student_email && invited.indexOf(String(row.student_email).toLowerCase()) !== -1) };
 }
 __name(gcalInsert, "gcalInsert");
 __name2(gcalInsert, "gcalInsert");
@@ -22101,7 +22538,7 @@ async function gcalCourseInsert(env, r, days, trainerEmail) {
   body.reminders = { useDefault: false, overrides: [{ method: "popup", minutes: 15 * 60 }] };
   let qs = "";
   if (auth.mode === "oauth") {
-    const g = [trainerEmail].concat(callDaysCc(env)).map((e) => String(e || "").trim().toLowerCase()).filter((e) => /@/.test(e));
+    const g = [trainerEmail].concat(callDaysCc(env)).concat(r.gcal_invite ? [r.to_email] : []).map((e) => String(e || "").trim().toLowerCase()).filter((e) => /@/.test(e));
     if (g.length) {
       body.attendees = [...new Set(g)].map((email) => ({ email }));
       body.guestsCanModify = false;
@@ -22111,7 +22548,7 @@ async function gcalCourseInsert(env, r, days, trainerEmail) {
   const rr = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(gcalCalendarId(env, auth.mode))}/events${qs}`, { method: "POST", headers: { "Authorization": "Bearer " + auth.token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const d = await rr.json().catch(() => null);
   if (!rr.ok || !d || !d.id) return { status: "error", error: d && d.error && d.error.message || "HTTP " + rr.status };
-  return { status: "ok", id: d.id, link: d.htmlLink || null };
+  return { status: "ok", id: d.id, link: d.htmlLink || null, cal: d.organizer && d.organizer.email || gcalCalendarId(env, auth.mode), invited: (body.attendees || []).map((a) => a.email) };
 }
 __name(gcalCourseInsert, "gcalCourseInsert");
 __name2(gcalCourseInsert, "gcalCourseInsert");
@@ -22180,7 +22617,7 @@ async function handleCallDaysAction(request, env, action) {
     if (!body.ns_student_id || !days.length) return json({ error: "Podaj kursanta i co najmniej jeden dzie\u0144" }, 400);
     const time = body.time && /^\d{1,2}:\d{2}$/.test(String(body.time)) ? String(body.time) : null;
     const now = Math.floor(Date.now() / 1e3), out = [];
-    const studentEmail = await nsUserEmailById(env, body.ns_student_id);
+    const studentEmail = body.invite_student === false ? null : /@/.test(String(body.student_email || "")) ? String(body.student_email).trim().slice(0, 160) : await nsUserEmailById(env, body.ns_student_id);
     for (const day of days) {
       const dup = await env.DB.prepare("SELECT id FROM call_days WHERE ns_student_id = ? AND day = ? AND IFNULL(time,'') = IFNULL(?, '')").bind(String(body.ns_student_id), day, time).first();
       if (dup) {
@@ -22195,7 +22632,7 @@ async function handleCallDaysAction(request, env, action) {
         g = { status: "error", error: e.message };
       }
       const r = await env.DB.prepare("INSERT INTO call_days (ns_student_id, student_name, day, time, note, trainer_email, trainer_name, trainer_phone, gcal_event_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(row.ns_student_id, row.student_name || null, day, time, row.note, row.trainer_email, row.trainer_name, row.trainer_phone, g.id || null, now).run();
-      out.push({ day, id: r.meta.last_row_id, gcal: g.status, gcal_error: g.error || null, invited: g.invited || [], student_gcal: g.status !== "ok" ? null : g.student_invited ? "invited" : studentEmail ? "not_invited" : "no_email" });
+      out.push({ day, id: r.meta.last_row_id, gcal: g.status, gcal_error: g.error || null, invited: g.invited || [], gcal_link: g.link || null, gcal_cal: g.cal || null, student_gcal: g.status !== "ok" ? null : g.student_invited ? "invited" : body.invite_student === false ? "skipped" : studentEmail ? "not_invited" : "no_email" });
     }
     return json({ ok: true, saved: out });
   }
@@ -22478,7 +22915,7 @@ async function studentLockTick(env) {
       const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
       await pg.connect();
       try {
-        const u = (await pg.query("SELECT first_name, last_name FROM users WHERE id::text = $1", [String(r.ns_student_id)])).rows[0];
+        const u = (await pg.query("SELECT first_name, last_name FROM users WHERE id = $1", [String(r.ns_student_id)])).rows[0];
         if (u) name = ((u.first_name || "") + " " + (u.last_name || "")).trim() || name;
       } finally {
         try {
