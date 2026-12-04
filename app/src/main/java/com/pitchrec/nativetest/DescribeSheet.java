@@ -216,6 +216,57 @@ public class DescribeSheet {
         LinearLayout contactBox = new LinearLayout(a);
         contactBox.setOrientation(LinearLayout.VERTICAL);
         body.addView(contactBox);
+
+        // ✏️ ROZMOWA TELEFONICZNA JAKO POPRAWKA — przy telefonach nie da się nagrać poprawki z zakładki KOREKTA
+        // (najpierw dzwonisz, potem nagrywasz), więc po nagraniu rozmowy wybierasz, którą korektę ona poprawia.
+        final String[] selFix = {""};
+        LinearLayout fixBox = new LinearLayout(a);
+        fixBox.setOrientation(LinearLayout.VERTICAL);
+        body.addView(fixBox);
+        final Runnable[] buildFix = new Runnable[1];
+        final java.util.List<NsClient.FixEntry>[] fixAll = new java.util.List[]{NsClient.cachedFix()};
+        final boolean[] fixAsked = {false};
+        buildFix[0] = () -> {
+            fixBox.removeAllViews();
+            if (local || !newRecording || !m.fixRecordId.isEmpty() || !isPhoneCat(selCat[0])) { selFix[0] = ""; return; }
+            if (!fixAsked[0]) {
+                fixAsked[0] = true;
+                String tok = prefs.getString("ns_token", null), em = prefs.getString("ns_email", "");
+                if (tok != null) NsClient.fetchNeedsCorrection(tok, em, false, (list, err) -> { if (err == null) { fixAll[0] = list; buildFix[0].run(); } });
+            }
+            List<NsClient.FixEntry> mine = new ArrayList<>();
+            if (fixAll[0] != null) for (NsClient.FixEntry fe : fixAll[0]) if (!fe.notCounted && catKey(fe.categoryName).equals(catKey(selCat[0]))) mine.add(fe);
+            if (mine.isEmpty()) { selFix[0] = ""; return; }
+            java.util.Collections.sort(mine, (x, y) -> String.valueOf(x.recordDate).compareTo(String.valueOf(y.recordDate)));
+            fixBox.addView(Ui.spacer(a, 10));
+            fixBox.addView(Ui.label(a, "✏️ " + L.t("TO POPRAWKA ROZMOWY Z KOREKTY?")));
+            TextView fh = Ui.text(a, L.f("W tej kategorii masz {0} nagrań do poprawy. Dotknij tego, które ta rozmowa poprawia — wyślę ją jako poprawkę. Nic nie zaznaczysz = nowe nagranie.", mine.size()), 11f, R.color.pr_muted);
+            fh.setPadding(0, 0, 0, (int) Ui.dp(a, 6));
+            fixBox.addView(fh);
+            for (NsClient.FixEntry fe : mine) {
+                boolean on = fe.id.equals(selFix[0]);
+                LinearLayout row = new LinearLayout(a);
+                row.setOrientation(LinearLayout.VERTICAL);
+                int pd = (int) Ui.dp(a, 9);
+                row.setPadding(pd, pd, pd, pd);
+                row.setBackground(Ui.rounded(on ? 0x33E8820C : 0x00000000, on ? 0xFFE8820C : 0x33FFFFFF, Ui.dp(a, on ? 2 : 1), Ui.dp(a, 8)));
+                String d = fe.recordDate != null && fe.recordDate.length() >= 10 ? fe.recordDate.substring(8, 10) + "." + fe.recordDate.substring(5, 7) + "." + fe.recordDate.substring(0, 4) : "";
+                TextView t1 = Ui.text(a, (on ? "✓ " : "") + L.cat(fe.categoryName) + (d.isEmpty() ? "" : "  ·  " + d), 13f, R.color.pr_text);
+                t1.setTypeface(Typeface.DEFAULT_BOLD);
+                row.addView(t1);
+                if (fe.weakText != null && !fe.weakText.isEmpty()) row.addView(Ui.text(a, fe.weakText, 11f, R.color.pr_muted));
+                if (fe.reviewDetails != null && !fe.reviewDetails.isEmpty()) row.addView(Ui.text(a, "💬 " + fe.reviewDetails, 11f, R.color.pr_text));
+                row.setOnClickListener(v -> { selFix[0] = fe.id.equals(selFix[0]) ? "" : fe.id; buildFix[0].run(); });
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rlp.bottomMargin = (int) Ui.dp(a, 5);
+                fixBox.addView(row, rlp);
+            }
+            if (!selFix[0].isEmpty()) {
+                TextView w = Ui.text(a, "⚠ " + L.t("Poprawkę wyślij w TYM SAMYM systemie mowy, co nagranie z błędem."), 11f, R.color.pr_warn);
+                w.setPadding(0, (int) Ui.dp(a, 2), 0, 0);
+                fixBox.addView(w);
+            }
+        };
         final Runnable[] buildContacts = new Runnable[1];
         buildContacts[0] = () -> {
             contactBox.removeAllViews();
@@ -288,6 +339,7 @@ public class DescribeSheet {
             }
             buildSpecial[0].run();
             buildContacts[0].run();
+            buildFix[0].run();
             if (ContactList.CATEGORY.equals(selCat[0]) && !clAsked[0]) {
                 clAsked[0] = true;
                 ContactList.refresh(a, true, () -> buildContacts[0].run());
@@ -452,6 +504,7 @@ public class DescribeSheet {
                 return;
             }
             m.name = name;
+            if (!selFix[0].isEmpty() && m.fixRecordId.isEmpty() && isPhoneCat(selCat[0])) m.fixRecordId = selFix[0]; // rozmowa wysłana jako poprawka
             m.cat = selCat[0];
             m.sys = local ? "" : !lockedSys.isEmpty() ? lockedSys : selSys[0];
             m.emotion = emo[0];
@@ -475,6 +528,14 @@ public class DescribeSheet {
         });
 
         root.addView(overlay);
+    }
+
+    // kategorie rozmów telefonicznych — tu poprawkę wybiera się PO nagraniu rozmowy
+    static boolean isPhoneCat(String c) { String k = catKey(c); return k.startsWith("telefon") || k.startsWith("phone"); }
+    static String catKey(String s) {
+        if (s == null) return "";
+        String n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replaceAll("\\p{M}", "");
+        return n.replace('ł', 'l').replace('Ł', 'L').toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
     }
 
     // Kategorie dla osob spoza kursu (bez "Zerówka" i "Phone do Kursanta/Trenera")
