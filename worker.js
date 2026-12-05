@@ -7063,11 +7063,112 @@ var worker_default = {
             if (d.slice(5) < bd.slice(5)) a--;
             return a >= 1 && a <= 100 ? a : null;
           }, "ageAt");
+          try {
+            await env.DB.prepare("ALTER TABLE legacy_courses ADD COLUMN hidden INTEGER").run();
+          } catch (e) {
+          }
           const LC = {};
-          for (const c of (await env.DB.prepare("SELECT id, lid, date, kind, days, price FROM legacy_courses ORDER BY date").all()).results || []) (LC[c.lid] = LC[c.lid] || []).push(c);
-          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", merged: r.merged ? 1 : 0, price: r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, ns_uid: r.ns_uid, age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
+          for (const c of (await env.DB.prepare("SELECT id, lid, date, kind, days, price, note FROM legacy_courses WHERE COALESCE(hidden, 0) = 0 ORDER BY date").all()).results || []) (LC[c.lid] = LC[c.lid] || []).push(c);
+          try {
+            await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN dup_of INTEGER").run();
+          } catch (e) {
+          }
+          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads WHERE dup_of IS NULL").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", merged: r.merged ? 1 : 0, price: r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, note: r.note || "", ns_uid: r.ns_uid, age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
           return json({ ok: true, rows });
         }
+        return json({ error: "Nieznana operacja" }, 404);
+      }
+      if (url.pathname.startsWith("/admin/dups")) {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await dupTables(env);
+        const now = Math.floor(Date.now() / 1e3);
+        if (request.method === "GET" && url.pathname === "/admin/dups") return json(await dupFind(env, Math.max(0.6, Math.min(0.95, Number(url.searchParams.get("min")) || 0.78))));
+        const b = await request.json().catch(() => ({}));
+        if (url.pathname === "/admin/dups/verdict" && request.method === "POST") {
+          const pk = dupPk(b.a, b.b);
+          if (!pk) return json({ error: "Brak pary" }, 400);
+          if (b.v) await env.DB.prepare("INSERT INTO dup_verdict (pk, v, by_email, at) VALUES (?,?,?,?) ON CONFLICT(pk) DO UPDATE SET v = excluded.v, by_email = excluded.by_email, at = excluded.at").bind(pk, String(b.v).slice(0, 10), who.email, now).run();
+          else await env.DB.prepare("DELETE FROM dup_verdict WHERE pk = ?").bind(pk).run();
+          return json({ ok: true, pk });
+        }
+        if (url.pathname === "/admin/dups/merge" && request.method === "POST") {
+          const K = b.keep || {}, D = b.drop || {}, kt = String(K.t || ""), dt = String(D.t || ""), kid = String(K.id || ""), did = String(D.id || "");
+          if (!kid || !did || kt === dt && kid === did) return json({ error: "Wybierz dwie r\xF3\u017Cne osoby" }, 400);
+          const leg = /* @__PURE__ */ __name(async (id) => await env.DB.prepare("SELECT * FROM legacy_leads WHERE id = ?").bind(Number(id) || 0).first(), "leg");
+          const log = { keep: K, drop: D, moved: [], added: null, prev: null, linked: null, cl: [] };
+          if (kt === "L" && dt === "L") {
+            const k = await leg(kid), d = await leg(did);
+            if (!k || !d) return json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+            log.prev = k;
+            const st = [];
+            log.moved = ((await env.DB.prepare("SELECT id FROM legacy_courses WHERE lid = ?").bind(d.id).all()).results || []).map((r) => r.id);
+            st.push(env.DB.prepare("UPDATE legacy_courses SET lid = ? WHERE lid = ?").bind(k.id, d.id));
+            const set = {};
+            const fill = /* @__PURE__ */ __name((f) => {
+              if ((k[f] == null || k[f] === "") && d[f] != null && d[f] !== "") set[f] = d[f];
+            }, "fill");
+            ["email", "phone", "address", "street", "zip", "city", "place", "birth", "ns_uid", "kind"].forEach(fill);
+            if (d.consult && (!k.consult || d.consult < k.consult)) set.consult = d.consult;
+            if (d.course) {
+              if (!k.course) {
+                set.course = d.course;
+                if (d.price != null) set.price = d.price;
+              } else if (Math.abs(csDiff(d.course, k.course)) > 60) {
+                log.added = "dup:" + d.id;
+                st.push(env.DB.prepare("INSERT INTO legacy_courses (lid, date, kind, days, price, note, skey, by_email, at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(skey) DO UPDATE SET lid = excluded.lid").bind(k.id, d.course, "podstawowy", null, d.price == null ? null : d.price, "kurs z podw\xF3jnego wpisu #" + d.id + " (" + (d.name || "") + ")", log.added, who.email, now));
+              } else if (k.price == null && d.price != null) set.price = d.price;
+            }
+            set.note = [k.note, "scalono z #" + d.id + " (" + (d.name || "") + (d.src ? ", " + d.src : "") + ")"].filter(Boolean).join(" \xB7 ").slice(0, 600);
+            const ks = Object.keys(set);
+            st.push(env.DB.prepare("UPDATE legacy_leads SET " + ks.map((f) => f + " = ?").join(", ") + ", edited = 1, by_email = ?, at = ? WHERE id = ?").bind(...ks.map((f) => set[f]), who.email, now, k.id));
+            st.push(env.DB.prepare("UPDATE legacy_leads SET merged = 1, dup_of = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(k.id, who.email, now, d.id));
+            await env.DB.batch(st);
+          } else if (kt === "N" && dt === "L" || kt === "L" && dt === "N") {
+            const lid = kt === "L" ? kid : did, uid = kt === "N" ? kid : did, l = await leg(lid);
+            if (!l) return json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+            log.linked = { id: l.id, prev: l.ns_uid || null };
+            await env.DB.prepare("UPDATE legacy_leads SET ns_uid = ?, edited = 1, note = ?, by_email = ?, at = ? WHERE id = ?").bind(uid, [l.note, "to samo konto co NS " + uid].filter(Boolean).join(" \xB7 ").slice(0, 600), who.email, now, l.id).run();
+          } else if (kt === "N" && dt === "N") {
+            await clTable(env);
+            log.cl = ((await env.DB.prepare("SELECT created FROM course_len WHERE uid = ? AND COALESCE(extra, 0) = 1").bind(did).all()).results || []).map((r) => r.created);
+            const lg = ((await env.DB.prepare("SELECT id FROM legacy_leads WHERE ns_uid = ?").bind(did).all()).results || []).map((r) => r.id);
+            log.moved = lg;
+            await env.DB.batch([env.DB.prepare("UPDATE OR IGNORE course_len SET uid = ? WHERE uid = ? AND COALESCE(extra, 0) = 1").bind(kid, did), env.DB.prepare("UPDATE legacy_leads SET ns_uid = ? WHERE ns_uid = ?").bind(kid, did)]);
+          } else return json({ error: "Nieznany rodzaj osoby" }, 400);
+          await env.DB.prepare("INSERT INTO dup_verdict (pk, v, by_email, at) VALUES (?,?,?,?) ON CONFLICT(pk) DO UPDATE SET v = excluded.v, by_email = excluded.by_email, at = excluded.at").bind(dupPk(K, D), "same", who.email, now).run();
+          const r0 = await env.DB.prepare("INSERT INTO dup_log (keep, drop_, data, by_email, at) VALUES (?,?,?,?,?)").bind(kt + kid, dt + did, JSON.stringify(log), who.email, now).run();
+          try {
+            await appSettingSet(env, "cl_ver", String(Date.now()));
+          } catch (e) {
+          }
+          return json({ ok: true, log: r0.meta && r0.meta.last_row_id });
+        }
+        if (url.pathname === "/admin/dups/undo" && request.method === "POST") {
+          const row = await env.DB.prepare("SELECT * FROM dup_log WHERE id = ?").bind(Number(b.log) || 0).first();
+          if (!row || row.undone) return json({ error: "Nie ma takiego scalenia (albo ju\u017C cofni\u0119te)" }, 404);
+          const L = JSON.parse(row.data || "{}"), K = L.keep || {}, D = L.drop || {}, st = [];
+          if (K.t === "L" && D.t === "L" && L.prev) {
+            const p = L.prev, F = ["email", "phone", "address", "street", "zip", "city", "place", "birth", "ns_uid", "kind", "consult", "course", "price", "note"];
+            st.push(env.DB.prepare("UPDATE legacy_leads SET " + F.map((f) => f + " = ?").join(", ") + " WHERE id = ?").bind(...F.map((f) => p[f] == null ? null : p[f]), p.id));
+            if ((L.moved || []).length) st.push(env.DB.prepare("UPDATE legacy_courses SET lid = ? WHERE id IN (" + L.moved.map(() => "?").join(",") + ")").bind(Number(D.id), ...L.moved));
+            if (L.added) st.push(env.DB.prepare("DELETE FROM legacy_courses WHERE skey = ?").bind(L.added));
+            st.push(env.DB.prepare("UPDATE legacy_leads SET merged = 0, dup_of = NULL WHERE id = ?").bind(Number(D.id)));
+          } else if (L.linked) st.push(env.DB.prepare("UPDATE legacy_leads SET ns_uid = ? WHERE id = ?").bind(L.linked.prev, L.linked.id));
+          else if (K.t === "N" && D.t === "N") {
+            for (const c of L.cl || []) st.push(env.DB.prepare("UPDATE OR IGNORE course_len SET uid = ? WHERE uid = ? AND created = ?").bind(String(D.id), String(K.id), c));
+            if ((L.moved || []).length) st.push(env.DB.prepare("UPDATE legacy_leads SET ns_uid = ? WHERE id IN (" + L.moved.map(() => "?").join(",") + ")").bind(String(D.id), ...L.moved));
+          }
+          st.push(env.DB.prepare("DELETE FROM dup_verdict WHERE pk = ?").bind(dupPk(K, D)), env.DB.prepare("UPDATE dup_log SET undone = 1 WHERE id = ?").bind(row.id));
+          await env.DB.batch(st);
+          try {
+            await appSettingSet(env, "cl_ver", String(Date.now()));
+          } catch (e) {
+          }
+          return json({ ok: true });
+        }
+        if (url.pathname === "/admin/dups/log" && request.method === "GET") return json({ ok: true, rows: (await env.DB.prepare("SELECT id, keep, drop_, by_email, at, undone FROM dup_log ORDER BY id DESC LIMIT 200").all()).results || [] });
         return json({ error: "Nieznana operacja" }, 404);
       }
       if (url.pathname === "/admin/course-len/bulk" && request.method === "POST") {
@@ -7092,6 +7193,38 @@ var worker_default = {
         if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
         await clTable(env);
         const b = await request.json().catch(() => ({})), uid = String(b.uid || "").slice(0, 40), cr = String(b.created || "");
+        if (/^L\d+$/.test(uid) && /^LC?\d+$/.test(cr)) {
+          if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+          const isC = cr.startsWith("LC"), id = Number(cr.replace(/\D/g, "")), T = isC ? "legacy_courses" : "legacy_leads";
+          const cur2 = await env.DB.prepare("SELECT * FROM " + T + " WHERE id = ?").bind(id).first();
+          if (!cur2) return json({ error: "Nie ma takiego kursu w starej bazie" }, 404);
+          const set2 = {};
+          if (b.price !== void 0) {
+            const pS = String(b.price == null ? "" : b.price).replace(/[\s\u00a0]/g, "").replace(/zł|pln/ig, "").replace(",", ".");
+            if (pS !== "" && !isFinite(Number(pS))) return json({ error: "Cena nie jest liczb\u0105" }, 400);
+            set2.price = pS === "" ? null : Math.round(Number(pS));
+          }
+          if (isC && b.days != null && b.days !== "" && Number(b.days) > 0) set2.days = Math.min(40, Math.round(Number(b.days)));
+          if (isC && b.from && /^\d{4}-\d{2}-\d{2}$/.test(String(b.from))) set2.date = String(b.from);
+          if (!isC && b.from && /^\d{4}-\d{2}-\d{2}$/.test(String(b.from))) set2.course = String(b.from);
+          if (b.note_add) set2.note = String((cur2.note ? cur2.note + " \xB7 " : "") + String(b.note_add)).slice(0, 600);
+          if (isC && b.hidden !== void 0) {
+            try {
+              await env.DB.prepare("ALTER TABLE legacy_courses ADD COLUMN hidden INTEGER").run();
+            } catch (e) {
+            }
+            set2.hidden = b.hidden ? 1 : 0;
+          }
+          if (!isC && b.clear && cur2.course) {
+            set2.note = String((set2.note || cur2.note || "") + (set2.note || cur2.note ? " \xB7 " : "") + "usuni\u0119ty zdublowany kurs podstawowy " + cur2.course + (cur2.price != null ? " (" + cur2.price + " z\u0142)" : "")).slice(0, 600);
+            set2.course = null;
+            set2.price = null;
+          }
+          if (!Object.keys(set2).length) return json({ error: "Nic do zmiany" }, 400);
+          const ks2 = Object.keys(set2);
+          await env.DB.prepare("UPDATE " + T + " SET " + ks2.map((k) => k + " = ?").join(", ") + (isC ? "" : ", edited = 1") + " WHERE id = ?").bind(...ks2.map((k) => set2[k]), id).run();
+          return json({ ok: true, set: set2 });
+        }
         if (!uid || !/^(\d{4}-\d{2}-\d{2}|x\d{6,16})$/.test(cr)) return json({ error: "Z\u0142y kurs" }, 400);
         if (!who.admin) {
           let okT = false;
@@ -7120,6 +7253,10 @@ var worker_default = {
           }
           Object.assign(set, { dates: JSON.stringify(dl), cstart: dl[0], cend: dl[dl.length - 1], days: dl.length });
         }
+        if (!b.from && b.days !== void 0 && b.days !== null && b.days !== "" && Number(b.days) > 0) set.days = Math.min(40, Math.round(Number(b.days)));
+        if (b.note_add) set.note = String((cur && cur.note ? cur.note + " \xB7 " : "") + String(b.note_add)).slice(0, 300);
+        if (b.sessions !== void 0) set.sessions = b.sessions === "" || b.sessions == null ? null : Math.max(0, Math.min(500, Math.round(Number(b.sessions) || 0))) || null;
+        if (b.kind !== void 0 && b.kind !== null) set.kind = String(b.kind).slice(0, 60);
         if (!Object.keys(set).length) return json({ error: "Nic do zmiany" }, 400);
         if (!cur) await env.DB.prepare("INSERT INTO course_len (uid, created, kind, note, by_email, at, currency, hidden, extra) VALUES (?,?,?,?,?,?,?,0,?)").bind(uid, cr, "", "", who.email, Math.floor(Date.now() / 1e3), "PLN", cr.startsWith("x") ? 1 : 0).run();
         const ks = Object.keys(set);
@@ -15538,6 +15675,184 @@ function csFold(x) {
   return String(x || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").replace(/[^a-z0-9@. ]+/g, " ").replace(/\s+/g, " ").trim();
 }
 __name(csFold, "csFold");
+async function dupTables(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS dup_verdict (pk TEXT PRIMARY KEY, v TEXT, by_email TEXT, at INTEGER)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS dup_log (id INTEGER PRIMARY KEY AUTOINCREMENT, keep TEXT, drop_ TEXT, data TEXT, by_email TEXT, at INTEGER, undone INTEGER)").run();
+  try {
+    await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN dup_of INTEGER").run();
+  } catch (e) {
+  }
+}
+__name(dupTables, "dupTables");
+function dupPk(a, b) {
+  if (!a || !b || !a.id || !b.id) return "";
+  return [String(a.t) + a.id, String(b.t) + b.id].sort().join("|");
+}
+__name(dupPk, "dupPk");
+var DUP_FN = { ola: "aleksandra", olka: "aleksandra", wojtek: "wojciech", janek: "jan", irek: "ireneusz", kuba: "jakub", przemek: "przemyslaw", slawek: "slawomir", wiesiek: "wieslaw", piotrek: "piotr", bartek: "bartlomiej", tomek: "tomasz", olek: "aleksander", kasia: "katarzyna", basia: "barbara", gosia: "malgorzata", magda: "magdalena", ania: "anna", asia: "joanna", zosia: "zofia", marysia: "maria", krzysiek: "krzysztof", grzesiek: "grzegorz", maciek: "maciej", jacek: "jacek", staszek: "stanislaw", antek: "antoni", franek: "franciszek", jasiek: "jan", adas: "adam", kamil: "kamil", ela: "elzbieta", ula: "urszula", agnieszka: "agnieszka", dominika: "dominika", mateusz: "mateusz", lukas: "lukasz", michael: "michal", mike: "michal", peter: "piotr", thomas: "tomasz", martin: "marcin", jakob: "jakub", jacob: "jakub", daniel: "daniel", sebek: "sebastian", seba: "sebastian", szymek: "szymon", wiktor: "wiktor", filipek: "filip", pawelek: "pawel" };
+var DUP_STOP = /* @__PURE__ */ new Set(["online", "kurs", "kursy", "podstawowy", "podstawowe", "mk", "utrwalanie", "refresh", "pan", "pani", "dr", "mgr", "rodzic", "mama", "tata", "syn", "corka", "brat", "siostra", "indywidualny", "indywidualnie", "grupa", "skype", "zoom", "nowy", "nowa", "jr", "sr"]);
+var DUP_FIRST = new Set(Object.values(DUP_FN).concat(["adam", "adrian", "agata", "alicja", "andrzej", "anna", "antoni", "arkadiusz", "artur", "beata", "dariusz", "dawid", "damian", "daria", "dorota", "edyta", "emil", "ewa", "ewelina", "filip", "gabriela", "hubert", "igor", "iwona", "izabela", "jacek", "jakub", "jan", "jaroslaw", "joanna", "jerzy", "julia", "justyna", "kamil", "karol", "karolina", "katarzyna", "konrad", "krystian", "krzysztof", "lena", "leszek", "lukasz", "maciej", "magdalena", "maja", "marcin", "marek", "mariusz", "marta", "mateusz", "michal", "mikolaj", "milosz", "monika", "natalia", "nikola", "norbert", "oliwia", "oskar", "patryk", "pawel", "piotr", "przemyslaw", "rafal", "robert", "roman", "sebastian", "slawomir", "sonia", "stanislaw", "szymon", "tomasz", "wiktor", "wiktoria", "witold", "wojciech", "zbigniew", "zuzanna", "radek", "radoslaw", "max", "maks", "maksymilian", "albert", "alan", "kacper", "kamila", "klaudia", "kinga", "aleksandra", "aleksander", "bartosz", "borys", "dominik", "eryk", "franciszek", "grzegorz", "henryk", "ireneusz", "janusz", "jozef", "julian", "kazimierz", "lucjan", "malgorzata", "marian", "mieczyslaw", "nadia", "olaf", "paulina", "renata", "ryszard", "sylwia", "tadeusz", "tymon", "tymoteusz", "waldemar", "weronika", "zofia", "justi", "gosia", "irek", "beata"]));
+function dupTok(n) {
+  return plFold(String(n || "")).toLowerCase().replace(/\(.*?\)/g, " ").replace(/[^a-z\s-]/g, " ").replace(/-/g, " ").split(/\s+/).filter((t) => t.length > 1 && !DUP_STOP.has(t)).map((t) => DUP_FN[t] || t);
+}
+__name(dupTok, "dupTok");
+function dupNear(a, b, lim) {
+  for (const x of a.dts || []) for (const y of b.dts || []) if (Math.abs(csDiff(x, y)) <= lim) return true;
+  return false;
+}
+__name(dupNear, "dupNear");
+function dupSim(a, b) {
+  if (a === b) return 1;
+  const m = a.length, n = b.length;
+  if (!m || !n) return 0;
+  if (Math.abs(m - n) > 3) return 0;
+  let q = null, p = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const c = [i];
+    for (let j = 1; j <= n; j++) {
+      c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (q && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) c[j] = Math.min(c[j], q[j - 2] + 1);
+    }
+    q = p;
+    p = c;
+  }
+  return 1 - p[n] / Math.max(m, n);
+}
+__name(dupSim, "dupSim");
+function dupName(A, B) {
+  if (!A.length || !B.length) return 0;
+  const [S, L] = A.length <= B.length ? [A, B] : [B, A], used = /* @__PURE__ */ new Set();
+  let sum = 0, min = 1;
+  for (const t of S) {
+    let bi = -1, bv = 0;
+    L.forEach((u, i) => {
+      if (used.has(i)) return;
+      const v2 = dupSim(t, u);
+      if (v2 > bv) {
+        bv = v2;
+        bi = i;
+      }
+    });
+    if (bi < 0) return 0;
+    used.add(bi);
+    sum += bv;
+    min = Math.min(min, bv);
+  }
+  if (min < 0.78) return 0;
+  const v = sum / S.length;
+  return S.length >= 2 ? v : 0.6 * v;
+}
+__name(dupName, "dupName");
+var dupPhone = /* @__PURE__ */ __name((x) => {
+  const d = String(x || "").replace(/\D/g, "");
+  return d.length >= 9 ? d.slice(-9) : "";
+}, "dupPhone");
+var dupEmail = /* @__PURE__ */ __name((x) => {
+  const e = String(x || "").trim().toLowerCase();
+  return /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(e) && !/brak|nie ma|noemail|example/.test(e) ? e : "";
+}, "dupEmail");
+async function dupFind(env, minScore) {
+  const P = [];
+  for (const r of (await env.DB.prepare("SELECT l.*, (SELECT COUNT(*) FROM legacy_courses c WHERE c.lid = l.id) AS nc, (SELECT GROUP_CONCAT(c.date) FROM legacy_courses c WHERE c.lid = l.id) AS cds FROM legacy_leads l WHERE dup_of IS NULL").all()).results || [])
+    P.push({ t: "L", id: String(r.id), name: r.name || "", email: dupEmail(r.email), phone: dupPhone(r.phone), birth: /^\d{4}-\d{2}-\d{2}$/.test(r.birth || "") ? r.birth : "", city: plFold(String(r.city || "")).toLowerCase().trim(), cityR: r.city || "", consult: r.consult || "", course: r.course || "", nc: (r.course ? 1 : 0) + Number(r.nc || 0), src: r.src || "", ns_uid: r.ns_uid ? String(r.ns_uid) : "", merged: r.merged ? 1 : 0, dts: [r.consult, r.course].concat(String(r.cds || "").split(",")).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "")) });
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  try {
+    for (const u of (await pg.query(`SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, LOWER(u.email) AS email, to_jsonb(u) ->> 'phone' AS phone, to_jsonb(u) ->> 'city' AS city, LEFT(COALESCE(to_jsonb(u) ->> 'birthdate', to_jsonb(u) ->> 'birth_date', ''), 10) AS birth, u.created_at::text AS created, (SELECT COUNT(*) FROM records r WHERE r.user_id = u.id AND r.deleted_at IS NULL)::int AS nrec FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL`)).rows)
+      P.push({ t: "N", id: u.id, name: u.name || "", email: dupEmail(u.email), phone: dupPhone(u.phone), birth: /^\d{4}-\d{2}-\d{2}$/.test(u.birth || "") ? u.birth : "", city: plFold(String(u.city || "")).toLowerCase().trim(), cityR: u.city || "", created: String(u.created || "").slice(0, 10), nrec: u.nrec || 0, dts: [String(u.created || "").slice(0, 10)].filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)) });
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  const V = {};
+  for (const r of (await env.DB.prepare("SELECT pk, v FROM dup_verdict").all()).results || []) V[r.pk] = r.v;
+  const BL = /* @__PURE__ */ new Map(), add = /* @__PURE__ */ __name((k, i) => {
+    if (!BL.has(k)) BL.set(k, []);
+    BL.get(k).push(i);
+  }, "add");
+  P.forEach((p, i) => {
+    p.tk = dupTok(p.name);
+    if (p.email) add("e:" + p.email, i);
+    if (p.phone) add("p:" + p.phone, i);
+    for (const t of p.tk) if (t.length >= 3) {
+      add("a:" + t.slice(0, 3), i);
+      if (t.length >= 5) add("z:" + t.slice(-3), i);
+    }
+  });
+  const seen = /* @__PURE__ */ new Set(), out = [];
+  for (const [k, L] of BL) {
+    if (L.length < 2 || L.length > 400 && k[0] !== "e" && k[0] !== "p") continue;
+    for (let x = 0; x < L.length; x++) for (let y = x + 1; y < L.length; y++) {
+      const a = P[L[x]], b = P[L[y]], key = L[x] < L[y] ? L[x] + "," + L[y] : L[y] + "," + L[x];
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (a.t === "L" && b.t === "N" && a.ns_uid === b.id) continue;
+      if (b.t === "L" && a.t === "N" && b.ns_uid === a.id) continue;
+      if (a.t === "L" && b.t === "L" && a.ns_uid && a.ns_uid === b.ns_uid && (a.merged || b.merged)) continue;
+      const why = [], ns = dupName(a.tk, b.tk);
+      let sc = ns;
+      if (a.email && a.email === b.email) {
+        sc = Math.max(sc, 0.97);
+        why.push("ten sam e-mail");
+      }
+      if (a.phone && a.phone === b.phone) {
+        sc = Math.max(sc, 0.95);
+        why.push("ten sam telefon");
+      }
+      {
+        const one = a.tk.length === 1 ? a : b.tk.length === 1 ? b : null, oth = one === a ? b : a;
+        if (one && oth.tk.length >= 1 && ns > 0 && ns < 0.8 && !DUP_FIRST.has(one.tk[0])) {
+          const v = ns / 0.6;
+          if (v >= 0.88 && (oth.tk.length === 1 || !DUP_FIRST.has(oth.tk.find((t) => dupSim(t, one.tk[0]) >= 0.88) || ""))) {
+            const nr = dupNear(a, b, 150);
+            sc = Math.max(sc, nr ? 0.84 : 0.7);
+            why.push("samo nazwisko \u201E" + one.name + "\u201D" + (nr ? " \xB7 kurs/konsultacja w tym samym czasie" : ""));
+          }
+        }
+      }
+      if (!why.length && ns < 0.8) continue;
+      if (ns >= 0.8 && dupNear(a, b, 120)) {
+        sc = Math.min(1, sc + 0.04);
+        why.push("kursy w tym samym czasie");
+      }
+      if (ns >= 0.8) why.unshift(ns >= 0.99 ? "to samo imi\u0119 i nazwisko" : "podobne imi\u0119 i nazwisko (" + Math.round(ns * 100) + "%)");
+      if (a.birth && b.birth) {
+        if (a.birth === b.birth) {
+          sc = Math.min(1, sc + 0.1);
+          why.push("ta sama data urodzenia");
+        } else if (a.birth.slice(0, 4) !== b.birth.slice(0, 4)) {
+          sc -= why.length > 1 ? 0.15 : 0.45;
+          why.push("\u26A0 inna data urodzenia");
+        }
+      }
+      if (a.city && b.city) {
+        if (a.city === b.city || dupSim(a.city, b.city) >= 0.85) {
+          sc = Math.min(1, sc + 0.04);
+          why.push("to samo miasto");
+        } else if (why.length === 1) sc -= 0.05;
+      }
+      if (a.t === "N" && b.t === "N" && a.email && b.email && a.email !== b.email && ns < 0.99) sc -= 0.05;
+      if (sc < minScore) continue;
+      const pk = dupPk(a, b);
+      if (V[pk]) continue;
+      const pub = /* @__PURE__ */ __name((p) => {
+        const o = Object.assign({}, p);
+        delete o.tk;
+        delete o.dts;
+        delete o.city;
+        o.city = p.cityR;
+        delete o.cityR;
+        return o;
+      }, "pub");
+      out.push({ pk, sc: Math.round(sc * 100) / 100, why, a: pub(a), b: pub(b) });
+    }
+  }
+  out.sort((p, q) => q.sc - p.sc);
+  return { ok: true, pairs: out.slice(0, 4e3), total: out.length, people: P.length, dismissed: Object.values(V).filter((v) => v === "diff").length };
+}
+__name(dupFind, "dupFind");
 async function clTable(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_len (uid TEXT NOT NULL, created TEXT NOT NULL, days INTEGER, kind TEXT, note TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, created))").run();
   for (const c of ["sys TEXT", "price INTEGER", "currency TEXT", "cstart TEXT", "cend TEXT", "dates TEXT", "sessions INTEGER", "hidden INTEGER", "extra INTEGER"]) {
@@ -16222,6 +16537,10 @@ async function courseInfo(env, sid) {
     sys: c.sys,
     sys_src: c.msys ? "r\u0119cznie" : c.sys_src,
     sys_rec: c.sys_rec,
+    sys_auto: c.msys ? c.sys_auto || "" : c.sys,
+    sys_rule: c.rule_sys || "",
+    label: c.label || "",
+    sys_src0: c.sys_src || "",
     start: c.start,
     end: c.end,
     created: c.created,
