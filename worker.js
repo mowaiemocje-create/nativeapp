@@ -6550,7 +6550,7 @@ var worker_default = {
           const r = await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ?").bind(id).first();
           let mailed = false, mailErr = null;
           if (on && r && !(before && before.deposit_at) && body.mail !== false) {
-            const s = await ofSendDepositConfirm(env, r, who);
+            const s = await ofSendDepositConfirm(env, r, who, body);
             mailed = !!s.ok;
             if (!s.ok) mailErr = s.error || "nie wys\u0142ano";
           }
@@ -6592,9 +6592,34 @@ var worker_default = {
           if (!r) return json({ error: "Nie ma takiej rezerwacji" }, 404);
           return json(await ofLifecycle(env, r, act, body, who, now));
         }
+        if (url.pathname === "/offers/reminders/deposit-preview" && request.method === "POST") {
+          let r = body.id ? await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ?").bind(Number(body.id) || 0).first() : null;
+          if (r && r.deposit_at) return json({ ok: true, skip: true });
+          r = Object.assign({}, r || { to_email: body.to_email, student_name: body.name, start_date: body.start, child: body.child ? 1 : 0 }, /^(pl|sk|cs|en)$/.test(String(body.lang || "")) ? { lang: body.lang } : {});
+          if (!r.start_date) return json({ ok: true, skip: true });
+          return json({ ok: true, to: r.to_email, subject: ofT(r.lang).depS.replace("%d", ofDateL(r.start_date, r.lang, true)), html: ofDepositHtml(r) });
+        }
+        if (url.pathname === "/offers/reminders/info-preview" && request.method === "POST") {
+          const r = await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ?").bind(Number(body.id) || 0).first();
+          if (!r) return json({ error: "Nie ma takiej rezerwacji" }, 404);
+          const IM = ofInfoMail(r);
+          return json({ ok: true, to: r.to_email, subject: IM.subject, html: IM.html, edited: !!IM.edited });
+        }
+        if (url.pathname === "/offers/reminders/info-edit" && request.method === "POST") {
+          const r = await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ?").bind(Number(body.id) || 0).first();
+          if (!r) return json({ error: "Nie ma takiej rezerwacji" }, 404);
+          const v = body.reset ? null : JSON.stringify({ start: r.start_date, edit_subject: String(body.edit_subject || "").slice(0, 300), edit_html: mailEditClean(body.edit_html || ""), by: who.email || "", at: Math.floor(Date.now() / 1e3) });
+          await env.DB.prepare("UPDATE course_reminders SET info_edit = ? WHERE id = ?").bind(v, r.id).run();
+          return json({ ok: true, edited: !!v });
+        }
         if (url.pathname === "/offers/reminders/send-now" && request.method === "POST") {
           const r = await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ? AND COALESCE(cancelled, 0) = 0").bind(Number(body.id) || 0).first();
           if (!r) return json({ error: "Nie ma takiej rezerwacji" }, 404);
+          if (body.edit_html || body.edit_subject) {
+            const v = JSON.stringify({ start: r.start_date, edit_subject: String(body.edit_subject || "").slice(0, 300), edit_html: mailEditClean(body.edit_html || ""), by: who.email || "", at: Math.floor(Date.now() / 1e3) });
+            await env.DB.prepare("UPDATE course_reminders SET info_edit = ? WHERE id = ?").bind(v, r.id).run();
+            r.info_edit = v;
+          }
           const res = await ofSendCourseInfo(env, r);
           return json(res.ok ? { ok: true } : { error: res.error }, res.ok ? 200 : 502);
         }
@@ -6704,6 +6729,99 @@ var worker_default = {
           return json({ error: String(e.message || e) }, 500);
         }
       }
+      if (url.pathname.startsWith("/photos") || url.pathname.startsWith("/person-links")) {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, taken TEXT, w INTEGER, h INTEGER, by_email TEXT, at INTEGER)").run();
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS photo_faces (id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id INTEGER, x REAL, y REAL, w REAL, h REAL, person TEXT, name TEXT, descr TEXT)").run();
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS person_links (id INTEGER PRIMARY KEY AUTOINCREMENT, sid TEXT, url TEXT, title TEXT, by_email TEXT, at INTEGER)").run();
+        const SIDOK = /* @__PURE__ */ __name((x) => /^([0-9a-f-]{8,40}|L\d{1,9})$/i.test(String(x || "")), "SIDOK"), now = Math.floor(Date.now() / 1e3);
+        if (url.pathname.startsWith("/person-links")) {
+          if (url.pathname === "/person-links" && request.method === "GET") {
+            const sid = String(url.searchParams.get("sid") || "");
+            if (!SIDOK(sid)) return json({ error: "Brak osoby" }, 400);
+            return json({ ok: true, links: (await env.DB.prepare("SELECT id, url, title, at FROM person_links WHERE sid = ? ORDER BY id").bind(sid).all()).results || [] });
+          }
+          if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+          const b2 = await request.json().catch(() => ({}));
+          if (url.pathname === "/person-links" && request.method === "POST") {
+            const sid = String(b2.sid || ""), u = String(b2.url || "").trim().slice(0, 500);
+            if (!SIDOK(sid)) return json({ error: "Brak osoby" }, 400);
+            if (!/^https?:\/\/\S+$/i.test(u)) return json({ error: "To nie wygl\u0105da na link (https://\u2026)" }, 400);
+            const r0 = await env.DB.prepare("INSERT INTO person_links (sid, url, title, by_email, at) VALUES (?, ?, ?, ?, ?)").bind(sid, u, String(b2.title || "").slice(0, 200), who.email, now).run();
+            return json({ ok: true, id: r0.meta && r0.meta.last_row_id });
+          }
+          if (url.pathname === "/person-links/delete" && request.method === "POST") {
+            await env.DB.prepare("DELETE FROM person_links WHERE id = ?").bind(Number(b2.id) || 0).run();
+            return json({ ok: true });
+          }
+          return json({ error: "Nieznana operacja" }, 404);
+        }
+        if (!who.admin && request.method !== "GET") return json({ error: "Tylko administrator" }, 403);
+        if (url.pathname === "/photos/img" && request.method === "GET") {
+          const o = await env.RECORDINGS.get("photos/" + (Number(url.searchParams.get("id")) || 0) + ".jpg");
+          if (!o) return json({ error: "Brak zdj\u0119cia" }, 404);
+          return new Response(o.body, { headers: { "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=3600", "Access-Control-Allow-Origin": "*" } });
+        }
+        if (url.pathname === "/photos/descs" && request.method === "GET") {
+          const R = (await env.DB.prepare("SELECT person, name, descr FROM photo_faces WHERE person IS NOT NULL AND person != '' AND descr IS NOT NULL AND descr != ''").all()).results || [];
+          return json({ ok: true, faces: R.map((r) => ({ person: r.person, name: r.name, d: r.descr })) });
+        }
+        if (url.pathname === "/photos" && request.method === "GET") {
+          const person = String(url.searchParams.get("person") || ""), q = plFold(url.searchParams.get("q") || "");
+          let P = (await env.DB.prepare(person ? "SELECT p.* FROM photos p WHERE p.id IN (SELECT photo_id FROM photo_faces WHERE person = ?) ORDER BY COALESCE(p.taken, '') DESC, p.id DESC" : "SELECT * FROM photos ORDER BY COALESCE(taken, '') DESC, id DESC").bind(...person ? [person] : []).all()).results || [];
+          const F = (await env.DB.prepare("SELECT id, photo_id, x, y, w, h, person, name FROM photo_faces" + (P.length && P.length < 400 ? " WHERE photo_id IN (" + P.map((p) => +p.id).join(",") + ")" : "")).all()).results || [], FB = {};
+          for (const f of F) (FB[f.photo_id] = FB[f.photo_id] || []).push(f);
+          P = P.map((p) => Object.assign({}, p, { faces: FB[p.id] || [] }));
+          if (q) {
+            const W = q.split(/\s+/).filter(Boolean);
+            P = P.filter((p) => {
+              const h = plFold([p.title || "", ...(p.faces || []).map((f) => f.name || "")].join(" "));
+              return W.every((w) => h.includes(w));
+            });
+          }
+          return json({ ok: true, photos: P });
+        }
+        if (url.pathname === "/photos/upload" && request.method === "POST") {
+          const buf = await request.arrayBuffer();
+          if (!buf.byteLength || buf.byteLength > 8 * 1024 * 1024) return json({ error: "Zdj\u0119cie jest za du\u017Ce (maks. 8 MB)" }, 400);
+          const u8 = new Uint8Array(buf);
+          if (!(u8[0] === 255 && u8[1] === 216)) return json({ error: "To nie jest plik JPEG" }, 400);
+          const kind = url.searchParams.get("kind") === "group" ? "group" : "indiv", tk = /^\d{4}(-\d{2}(-\d{2})?)?$/.test(url.searchParams.get("taken") || "") ? url.searchParams.get("taken") : null;
+          const r0 = await env.DB.prepare("INSERT INTO photos (kind, title, taken, w, h, by_email, at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(kind, String(url.searchParams.get("title") || "").slice(0, 200), tk, Number(url.searchParams.get("w")) || null, Number(url.searchParams.get("h")) || null, who.email, now).run();
+          const id = r0.meta && r0.meta.last_row_id;
+          await env.RECORDINGS.put("photos/" + id + ".jpg", buf, { httpMetadata: { contentType: "image/jpeg" } });
+          return json({ ok: true, id });
+        }
+        const b = await request.json().catch(() => ({}));
+        if (url.pathname === "/photos/faces" && request.method === "POST") {
+          const pid = Number(b.photo_id) || 0;
+          if (!pid) return json({ error: "Brak zdj\u0119cia" }, 400);
+          const N = /* @__PURE__ */ __name((v) => {
+            v = Number(v);
+            return isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+          }, "N"), st = [env.DB.prepare("DELETE FROM photo_faces WHERE photo_id = ?").bind(pid)];
+          for (const f of (Array.isArray(b.faces) ? b.faces : []).slice(0, 200)) {
+            const per = SIDOK(f.person) ? String(f.person) : null, d = Array.isArray(f.desc) && f.desc.length === 128 ? JSON.stringify(f.desc.map((v) => Math.round(Number(v) * 1e4) / 1e4)) : null;
+            st.push(env.DB.prepare("INSERT INTO photo_faces (photo_id, x, y, w, h, person, name, descr) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(pid, N(f.x), N(f.y), N(f.w), N(f.h), per, per ? String(f.name || "").slice(0, 120) : null, d));
+          }
+          await env.DB.batch(st);
+          return json({ ok: true });
+        }
+        if (url.pathname === "/photos/meta" && request.method === "POST") {
+          const tk = /^\d{4}(-\d{2}(-\d{2})?)?$/.test(b.taken || "") ? b.taken : null;
+          await env.DB.prepare("UPDATE photos SET title = ?, kind = ?, taken = ? WHERE id = ?").bind(String(b.title || "").slice(0, 200), b.kind === "group" ? "group" : "indiv", tk, Number(b.id) || 0).run();
+          return json({ ok: true });
+        }
+        if (url.pathname === "/photos/delete" && request.method === "POST") {
+          const id = Number(b.id) || 0;
+          await env.DB.batch([env.DB.prepare("DELETE FROM photo_faces WHERE photo_id = ?").bind(id), env.DB.prepare("DELETE FROM photos WHERE id = ?").bind(id)]);
+          await env.RECORDINGS.delete("photos/" + id + ".jpg");
+          return json({ ok: true });
+        }
+        return json({ error: "Nieznana operacja" }, 404);
+      }
       if (url.pathname.startsWith("/student-photo")) {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
@@ -6722,7 +6840,7 @@ var worker_default = {
           return json({ ok: true, photos: ids });
         }
         const sid = String(url.searchParams.get("student_id") || "");
-        if (!/^[0-9a-f-]{8,40}$/i.test(sid)) return json({ error: "Brak kursanta" }, 400);
+        if (!/^([0-9a-f-]{8,40}|L\d{1,9})$/i.test(sid)) return json({ error: "Brak kursanta" }, 400);
         const key = "student-photos/" + sid + ".jpg";
         if (url.pathname === "/student-photo" && request.method === "GET") {
           const o = await env.RECORDINGS.get(key);
@@ -6923,6 +7041,10 @@ var worker_default = {
           await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN skey TEXT").run();
         } catch (e) {
         }
+        try {
+          await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN sv_key TEXT").run();
+        } catch (e) {
+        }
         await env.DB.prepare("CREATE TABLE IF NOT EXISTS legacy_courses (id INTEGER PRIMARY KEY AUTOINCREMENT, lid INTEGER, date TEXT, kind TEXT, days INTEGER, price INTEGER, note TEXT, skey TEXT UNIQUE, by_email TEXT, at INTEGER)").run();
         if (request.method === "POST" && url.pathname.endsWith("/import")) {
           const b = await request.json().catch(() => ({})), src = String(b.src || "import").slice(0, 40), rows = Array.isArray(b.rows) ? b.rows.slice(0, 2e4) : [];
@@ -6982,6 +7104,243 @@ var worker_default = {
         if (url.pathname.endsWith("/one") && request.method === "GET") {
           const r = await env.DB.prepare("SELECT * FROM legacy_leads WHERE id = ?").bind(Number(url.searchParams.get("id")) || 0).first();
           return r ? json({ ok: true, row: r }) : json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+        }
+        if (url.pathname.endsWith("/svlink") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), id = Number(b.id) || 0, k = String(b.sv_key || "").slice(0, 120) || null;
+          await env.DB.prepare("UPDATE legacy_leads SET sv_key = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(k, who.email, Math.floor(Date.now() / 1e3), id).run();
+          return json({ ok: true, id, sv_key: k });
+        }
+        if (url.pathname.endsWith("/cards") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), cards = Array.isArray(b.cards) ? b.cards.slice(0, 2e3) : [], D = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "D"), S = /* @__PURE__ */ __name((x, n) => String(x == null ? "" : x).trim().slice(0, n), "S");
+          const NF = /* @__PURE__ */ __name((x) => plFold(x).replace(/[^a-z0-9]/g, ""), "NF"), keys = /* @__PURE__ */ __name((nm) => {
+            const t = plFold(nm).split(/\s+/).filter(Boolean);
+            if (t.length < 2) return [];
+            return [NF(t.join("")), NF(t.slice().reverse().join("")), NF(t[0] + t[t.length - 1]), NF(t[t.length - 1] + t[0])];
+          }, "keys");
+          const LG = (await env.DB.prepare("SELECT id, name, birth, email, phone, address, city, consult, course, note, ns_uid FROM legacy_leads WHERE dup_of IS NULL").all()).results || [], LK = {};
+          for (const r of LG) for (const k of keys(r.name)) (LK[k] = LK[k] || []).push(r);
+          const NK = {}, NE = {}, NSU = [];
+          {
+            const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+            await pg.connect();
+            try {
+              for (const u of (await pg.query(`/* fresh ${Date.now()} */ SELECT id::text AS id, COALESCE(first_name,'') AS f, COALESCE(last_name,'') AS l, LOWER(COALESCE(email,'')) AS e, LEFT(COALESCE(to_jsonb(users) ->> 'birth_date', to_jsonb(users) ->> 'birthdate', ''), 10) AS b FROM users WHERE role = 'student' AND deleted_at IS NULL`)).rows) {
+                if (u.e) NE[u.e] = u;
+                NSU.push(u);
+                for (const k of keys(u.f + " " + u.l)) (NK[k] = NK[k] || []).push(u);
+              }
+            } finally {
+              try {
+                await pg.end();
+              } catch (e) {
+              }
+            }
+          }
+          const bOf = /* @__PURE__ */ __name((x) => String(x.birth || x.b || "").slice(0, 10), "bOf");
+          const lev = /* @__PURE__ */ __name((x, y) => {
+            if (x === y) return 0;
+            const m = x.length, n = y.length;
+            if (!m || !n) return m || n;
+            let pr = Array.from({ length: n + 1 }, (_, j) => j);
+            for (let i = 1; i <= m; i++) {
+              const cu = [i];
+              for (let j = 1; j <= n; j++) cu[j] = Math.min(pr[j] + 1, cu[j - 1] + 1, pr[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1));
+              pr = cu;
+            }
+            return pr[n];
+          }, "lev");
+          const sim = /* @__PURE__ */ __name((x, y) => 1 - lev(x, y) / Math.max(x.length, y.length), "sim"), toks = /* @__PURE__ */ __name((nm) => plFold(nm).replace(/[^a-z\s-]/g, " ").split(/[\s-]+/).filter((w) => w.length > 1), "toks");
+          const FB = {}, fAdd = /* @__PURE__ */ __name((t, id, name, birth) => {
+            const T = toks(name);
+            if (T.length < 2) return;
+            const o = { t, id, name, birth: String(birth || "").slice(0, 10), T };
+            for (const w of T) (FB[w.slice(0, 2)] = FB[w.slice(0, 2)] || []).push(o);
+          }, "fAdd");
+          for (const r of LG) fAdd("L", r.id, r.name, r.birth);
+          const NBI = {};
+          for (const u of NSU) {
+            NBI[u.id] = u;
+            fAdd("N", u.id, u.f + " " + u.l, u.b);
+          }
+          const fuzzy = /* @__PURE__ */ __name((nm, bd) => {
+            const T = toks(nm), seen = {}, out2 = [];
+            if (T.length < 2) return out2;
+            for (const w of T) for (const o of FB[w.slice(0, 2)] || []) {
+              const key = o.t + o.id;
+              if (seen[key]) continue;
+              seen[key] = 1;
+              if (bd && o.birth && o.birth !== bd) continue;
+              let best = 0;
+              for (let i = 0; i < o.T.length; i++) for (let j = 0; j < o.T.length; j++) {
+                if (i === j) continue;
+                let s1 = 0, s2 = 0, a1 = -1;
+                T.forEach((x, k) => {
+                  const v = sim(x, o.T[i]);
+                  if (v > s1) {
+                    s1 = v;
+                    a1 = k;
+                  }
+                });
+                T.forEach((x, k) => {
+                  if (k !== a1) s2 = Math.max(s2, sim(x, o.T[j]));
+                });
+                if (s1 >= 0.8 && s2 >= 0.7) best = Math.max(best, (s1 + s2) / 2 + (bd && o.birth === bd ? 0.2 : 0));
+              }
+              if (best) out2.push({ t: o.t, id: o.id, name: o.name, birth: o.birth || null, score: Math.round(best * 100) / 100 });
+            }
+            return out2.sort((x, y) => y.score - x.score).slice(0, 4);
+          }, "fuzzy");
+          const LBI = {};
+          for (const r of LG) LBI[r.id] = r;
+          const pick = /* @__PURE__ */ __name((L, birth) => {
+            if (!L || !L.length) return null;
+            const U = [...new Map(L.map((x) => [x.id, x])).values()];
+            const bb = U.filter((x) => birth && bOf(x) === birth);
+            if (bb.length) return bb[0];
+            const nob = U.filter((x) => !birth || !bOf(x));
+            return nob.length === 1 ? nob[0] : null;
+          }, "pick");
+          const now = Math.floor(Date.now() / 1e3), out = [], st = [];
+          for (let i = 0; i < cards.length; i++) {
+            if (cards[i] && /^N/.test(String(cards[i].match || "")) && NBI[String(cards[i].match).slice(1)]) {
+              const u = NBI[String(cards[i].match).slice(1)];
+              cards[i].name = (u.f + " " + u.l).trim();
+            }
+            const c = cards[i], nm = S(c.name, 120), bd = D(c.birth), em = S(c.email, 160).toLowerCase(), K = keys(nm);
+            if (K.length === 0) {
+              out.push({ i, action: "skip", why: "brak imienia i nazwiska" });
+              continue;
+            }
+            let lg = null, ns = null, cands = null;
+            if (c.match && /^L\d+$/.test(String(c.match))) lg = LBI[+String(c.match).slice(1)] || null;
+            else {
+              for (const k of K) {
+                lg = pick(LK[k], bd);
+                if (lg) break;
+              }
+            }
+            if (c.match && /^N.+/.test(String(c.match))) {
+              ns = NBI[String(c.match).slice(1)] || null;
+              if (ns) lg = LG.find((r) => r.ns_uid === ns.id) || null;
+            } else if (c.match !== "new") {
+              ns = em && NE[em] ? NE[em] : null;
+              if (!ns && !c.match) for (const k of K) {
+                ns = pick(NK[k], bd);
+                if (ns) break;
+              }
+            }
+            if (!lg && !ns && !c.match) {
+              cands = fuzzy(nm, bd);
+              if (!cands.length) cands = null;
+            }
+            const note = S(c.note, 2e3);
+            if (lg) {
+              const set = {}, fill = /* @__PURE__ */ __name((col, v) => {
+                if (v && !lg[col]) set[col] = v;
+              }, "fill");
+              fill("email", em);
+              fill("phone", S(c.phone, 60));
+              fill("address", S(c.address, 160));
+              fill("city", S(c.city, 80));
+              fill("birth", bd);
+              fill("consult", D(c.consult));
+              fill("course", D(c.course));
+              if (note && !String(lg.note || "").includes("Karta ze skanu")) set.note = (lg.note ? lg.note + "\n" : "") + note;
+              if (ns && !lg.ns_uid) set.ns_uid = ns.id;
+              out.push({ i, action: Object.keys(set).length ? "updated" : "same", lid: lg.id, ns_uid: lg.ns_uid || ns && ns.id || null, name: lg.name, fields: Object.keys(set) });
+              if (!b.dry && Object.keys(set).length) {
+                const ks = Object.keys(set);
+                st.push(env.DB.prepare("UPDATE legacy_leads SET " + ks.map((k) => k + " = ?").join(", ") + ", edited = 1, by_email = ?, at = ? WHERE id = ?").bind(...ks.map((k) => set[k]), who.email, now, lg.id));
+              }
+              continue;
+            }
+            out.push({ i, action: ns ? "new_linked" : "new", ns_uid: ns ? ns.id : null, name: nm, cands });
+            if (!b.dry) st.push(env.DB.prepare("INSERT INTO legacy_leads (src, name, email, city, place, birth, consult, course, kind, ns_uid, by_email, at, phone, address, note, edited, merged) VALUES ('karty ze skan\xF3w', ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 1, ?)").bind(nm, em, S(c.city, 80), csPlace(c.city, ""), bd, D(c.consult), D(c.course), ns ? ns.id : null, who.email, now, S(c.phone, 60), S(c.address, 160), note, ns ? 1 : 0));
+          }
+          if (!b.dry) {
+            try {
+              for (let j = 0; j < st.length; j += 40) await env.DB.batch(st.slice(j, j + 40));
+            } catch (e) {
+              return json({ error: "Zapis do bazy nie powi\xF3d\u0142 si\u0119: " + String(e.message || e) }, 500);
+            }
+            const nn = out.filter((o) => o.action === "new" || o.action === "new_linked");
+            if (nn.length) {
+              const R = (await env.DB.prepare("SELECT id, name, birth FROM legacy_leads WHERE src = 'karty ze skan\xF3w' AND at = ?").bind(now).all()).results || [];
+              for (const o of nn) {
+                const c = cards[o.i], r = R.find((x) => x.name === S(c.name, 120) && (x.birth || null) === D(c.birth));
+                if (r) o.lid = r.id;
+              }
+            }
+          }
+          return json({ ok: true, dry: !!b.dry, results: out, counts: out.reduce((a, o) => (a[o.action] = (a[o.action] || 0) + 1, a), {}) });
+        }
+        if (url.pathname.endsWith("/autofix") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), now = Math.floor(Date.now() / 1e3), st = [], D = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "").slice(0, 10)) ? String(x).slice(0, 10) : null, "D");
+          const cap = /* @__PURE__ */ __name((w) => w.split("-").map((x) => x.toLocaleLowerCase("pl").replace(/[a-zà-žąćęłńóśźż]/, (ch) => ch.toLocaleUpperCase("pl"))).join("-"), "cap");
+          const fixName = /* @__PURE__ */ __name((n) => String(n || "").split(/(\s+)/).map((w) => {
+            const L = w.replace(/[^A-Za-zÀ-žĄĆĘŁŃÓŚŹŻąćęłńóśźż]/g, "");
+            if (L.length < 2) return w;
+            const up = L === L.toLocaleUpperCase("pl"), lo = L === L.toLocaleLowerCase("pl");
+            return up || lo ? cap(w) : w;
+          }).join(""), "fixName");
+          const R = (await env.DB.prepare("SELECT id, name, consult, course, ns_uid, sv_key, email, phone FROM legacy_leads WHERE dup_of IS NULL").all()).results || [];
+          const names = [], cons = [], hasC = {}, mails = [];
+          for (const r of R) {
+            const ph = String(r.phone || ""), m = ph.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+            if (!m) continue;
+            const em = m[0].toLowerCase(), np = ph.replace(m[0], " ").replace(/\b(e-?mail|mail|tel\.?|telefon)\b\s*:?/gi, " ").replace(/\s+/g, " ").replace(/^[\s,;:\/-]+|[\s,;:\/-]+$/g, "").trim(), ne = r.email ? r.email : em;
+            mails.push({ id: r.id, name: r.name, email: ne, phone: np, moved: !r.email });
+            st.push(env.DB.prepare("UPDATE legacy_leads SET email = ?, phone = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(ne, np, who.email, now, r.id));
+          }
+          for (const r of R) if (r.consult && r.ns_uid) hasC[r.ns_uid] = 1;
+          for (const r of R) {
+            const nn = fixName(r.name);
+            if (r.name && nn !== r.name) {
+              names.push({ id: r.id, from: r.name, to: nn });
+              st.push(env.DB.prepare("UPDATE legacy_leads SET name = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(nn, who.email, now, r.id));
+            }
+            const c = D(r.course);
+            if (!r.consult && c && !r.sv_key && !(r.ns_uid && hasC[r.ns_uid])) {
+              cons.push({ id: r.id, name: nn, consult: c });
+              st.push(env.DB.prepare("UPDATE legacy_leads SET consult = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(c, who.email, now, r.id));
+              if (r.ns_uid) hasC[r.ns_uid] = 1;
+            }
+          }
+          const nsAdd = [];
+          for (const x of Array.isArray(b.ns) ? b.ns.slice(0, 3e3) : []) {
+            const u = String(x.ns_uid || "").trim().slice(0, 40), c = D(x.course);
+            if (!u || !c || hasC[u]) continue;
+            hasC[u] = 1;
+            const nm = fixName(String(x.name || "").slice(0, 120));
+            nsAdd.push({ ns_uid: u, name: nm, consult: c });
+            st.push(env.DB.prepare("INSERT INTO legacy_leads (src, name, consult, course, ns_uid, merged, edited, by_email, at) VALUES ('konsultacja', ?, ?, ?, ?, 1, 1, ?, ?)").bind(nm, c, c, u, who.email, now));
+          }
+          if (!b.dry && st.length) {
+            try {
+              for (let j = 0; j < st.length; j += 40) await env.DB.batch(st.slice(j, j + 40));
+            } catch (e) {
+              return json({ error: "Zapis do bazy nie powi\xF3d\u0142 si\u0119: " + String(e.message || e) }, 500);
+            }
+          }
+          return json({ ok: true, dry: !!b.dry, names, consults: cons, ns: nsAdd, mails });
+        }
+        if (url.pathname.endsWith("/consult") && request.method === "POST") {
+          const b = await request.json().catch(() => ({})), D = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "D"), now = Math.floor(Date.now() / 1e3), c = D(b.consult);
+          if (b.id) {
+            const r = await env.DB.prepare("SELECT id FROM legacy_leads WHERE id = ?").bind(Number(b.id) || 0).first();
+            if (!r) return json({ error: "Nie ma takiej osoby w starej bazie" }, 404);
+            await env.DB.prepare("UPDATE legacy_leads SET consult = ?, edited = 1, by_email = ?, at = ? WHERE id = ?").bind(c, who.email, now, r.id).run();
+            return json({ ok: true, id: r.id, consult: c });
+          }
+          const nu = String(b.ns_uid || "").trim().slice(0, 40);
+          if (!nu || !c) return json({ error: "Brak kursanta albo daty" }, 400);
+          const ex = await env.DB.prepare("SELECT id FROM legacy_leads WHERE ns_uid = ? AND src = 'konsultacja' LIMIT 1").bind(nu).first();
+          if (ex) {
+            await env.DB.prepare("UPDATE legacy_leads SET consult = ?, by_email = ?, at = ? WHERE id = ?").bind(c, who.email, now, ex.id).run();
+            return json({ ok: true, id: ex.id, consult: c });
+          }
+          const r0 = await env.DB.prepare("INSERT INTO legacy_leads (src, name, consult, course, ns_uid, merged, edited, by_email, at) VALUES ('konsultacja', ?, ?, ?, ?, 1, 1, ?, ?)").bind(String(b.name || "").slice(0, 120), c, D(b.course), nu, who.email, now).run();
+          return json({ ok: true, id: r0.meta && r0.meta.last_row_id, consult: c });
         }
         if (url.pathname.endsWith("/merge") && request.method === "POST") {
           const b = await request.json().catch(() => ({})), id = Number(b.id) || 0, nu = String(b.ns_uid || "").trim().slice(0, 40);
@@ -7080,7 +7439,7 @@ var worker_default = {
           if (!vok) for (const k in LC) LC[k].forEach((c) => {
             c.price = null;
           });
-          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads WHERE dup_of IS NULL").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", birth: r.birth || "", merged: r.merged ? 1 : 0, price: !vok || r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, note: r.note || "", ns_uid: r.ns_uid, age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
+          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads WHERE dup_of IS NULL").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", birth: r.birth || "", merged: r.merged ? 1 : 0, price: !vok || r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, note: r.note || "", ns_uid: r.ns_uid, sv_key: r.sv_key || "", email: r.email || "", age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
           return json({ ok: true, rows, locked: !vok });
         }
         return json({ error: "Nieznana operacja" }, 404);
@@ -14919,7 +15278,7 @@ async function consCreate(env, b, who) {
     if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) merr = "z\u0142y adres e-mail";
     else {
       const account = await appSettingGet(env, "google_account") || "", w = consWhen(c.start_at, lang), T = CONS_TXT[lang];
-      const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: email, replyTo: account || who.email, subject: T.subj + " \xB7 " + w.date + " " + w.time, html: consMailHtml(c) }));
+      const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: email, replyTo: account || who.email, ...mailEdit(b, T.subj + " \xB7 " + w.date + " " + w.time, consMailHtml(c)) }));
       if (s && s.ok) mailAt = Math.floor(Date.now() / 1e3);
       else merr = s && s.error || "nie wys\u0142ano";
     }
@@ -14940,7 +15299,8 @@ async function consHandle(request, env, url) {
     if (url.pathname === "/consultations/preview" && request.method === "POST") {
       const start = Date.parse(String(q.start || ""));
       if (!isFinite(start)) return json({ error: "Z\u0142a data" }, 400);
-      return json({ ok: true, html: consMailHtml({ name: q.name, start_at: Math.floor(start / 1e3), minutes: parseInt(q.minutes, 10) || 60, mode: q.mode === "whatsapp" ? "whatsapp" : "meet", lang: CONS_TXT[q.lang] ? q.lang : "pl", note: q.note || "" }) });
+      const lg = CONS_TXT[q.lang] ? q.lang : "pl", wq = consWhen(Math.floor(start / 1e3), lg);
+      return json({ ok: true, to: q.email || "", subject: CONS_TXT[lg].subj + " \xB7 " + wq.date + " " + wq.time, html: consMailHtml({ name: q.name, start_at: Math.floor(start / 1e3), minutes: parseInt(q.minutes, 10) || 60, mode: q.mode === "whatsapp" ? "whatsapp" : "meet", lang: lg, note: q.note || "" }) });
     }
     if (url.pathname === "/consultations/update" && request.method === "POST") {
       const r = await env.DB.prepare("SELECT * FROM consultations WHERE id = ?").bind(Number(q.id) || 0).first();
@@ -15475,7 +15835,7 @@ async function indHandle(request, env, url) {
     if (q.mail !== false) {
       await ensureGoogleTables(env);
       const account = await appSettingGet(env, "google_account") || "";
-      const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: x.to, cc: q.cc_me ? who.email : null, replyTo: who.email, subject, html }));
+      const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: x.to, cc: q.cc_me ? who.email : null, replyTo: who.email, ...mailEdit(q, subject, html) }));
       if (!s.ok) return json({ error: s.error || "Nie wys\u0142ano maila" }, 502);
       mailAt = now;
       try {
@@ -17912,6 +18272,7 @@ async function ofTables(env) {
     "variants TEXT",
     "pick_token TEXT",
     "picked TEXT",
+    "info_edit TEXT",
     "picked_at INTEGER",
     "payee TEXT"
   ]) {
@@ -17923,6 +18284,16 @@ async function ofTables(env) {
 }
 __name(ofTables, "ofTables");
 __name2(ofTables, "ofTables");
+function mailEditClean(h) {
+  return String(h || "").slice(0, 4e5).replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<(iframe|object|embed|form)[\s\S]*?<\/\1>/gi, "").replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
+}
+__name(mailEditClean, "mailEditClean");
+function mailEdit(b, subject, html) {
+  const s = b && typeof b.edit_subject === "string" && b.edit_subject.trim() ? b.edit_subject.trim().slice(0, 300) : subject;
+  const h = b && typeof b.edit_html === "string" && b.edit_html.replace(/<[^>]*>/g, "").trim() ? mailEditClean(b.edit_html) : html;
+  return { subject: s, html: h };
+}
+__name(mailEdit, "mailEdit");
 function ofMime(o) {
   const imgs = [];
   const html = String(o.html || "").replace(/src=(["'])data:(image\/[a-z+.-]+);base64,([A-Za-z0-9+/=\s]+)\1/gi, (m2, q, type, data) => {
@@ -18570,7 +18941,7 @@ async function ofbReply(env, b, who) {
   if (b.preview) return { ok: true, subject, html, to: f.to_email };
   await ensureGoogleTables(env);
   const account = await appSettingGet(env, "google_account") || "";
-  const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: f.to_email, cc: ofReminderTo(env), replyTo: account || who.email, subject, html }));
+  const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: f.to_email, cc: ofReminderTo(env), replyTo: account || who.email, ...mailEdit(b, subject, html) }));
   if (!sres.ok) return { ok: false, error: sres.error || "Nie wys\u0142ano" };
   const now = Math.floor(Date.now() / 1e3);
   if (kind === "terms") {
@@ -18840,7 +19211,7 @@ async function ofFluencySend(env, b, who) {
     if (!x.account && (x.deposit || (st.price || variants.length > 1) && x.pay_mode !== "cash")) return { ok: false, error: "Podaj numer konta" };
     await ensureGoogleTables(env);
     const account = await appSettingGet(env, "google_account") || "";
-    const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: x.to, cc: b.cc_me ? who.email : null, replyTo: who.email, subject, html }));
+    const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: x.to, cc: b.cc_me ? who.email : null, replyTo: who.email, ...mailEdit(b, subject, html) }));
     if (!s.ok) return { ok: false, error: s.error || "Nie wys\u0142ano maila" };
     mailed = true;
     try {
@@ -19528,6 +19899,7 @@ async function ofLifecycle(env, r, act, b, who, now) {
     upd = { auto_armed: on ? now : null };
     if (on) {
       upd.error = null;
+      if (b.edit_html || b.edit_subject) upd.info_edit = JSON.stringify({ start: r.start_date, edit_subject: String(b.edit_subject || "").slice(0, 300), edit_html: mailEditClean(b.edit_html || ""), by, at: now });
     }
     ev.push({ t: now, a: on ? "arm" : "disarm", by });
   } else if (act === "paid" || act === "preview-mail" && b.kind === "paid") {
@@ -19627,7 +19999,7 @@ async function ofLifecycle(env, r, act, b, who, now) {
   await env.DB.prepare("UPDATE course_reminders SET " + keys.map((k) => k + " = ?").join(", ") + " WHERE id = ?").bind(...keys.map((k) => upd[k]), r.id).run();
   let mailed = false, mail_error = null;
   if (mail && b.mail !== false) {
-    const s = await ofSendLife(env, x, mail, who);
+    const s = await ofSendLife(env, x, Object.assign({}, mail, mailEdit(b, mail.subject, mail.html)), who);
     mailed = !!s.ok;
     if (!s.ok) mail_error = s.error || "nie wys\u0142ano";
   }
@@ -19649,11 +20021,11 @@ function ofDepositHtml(r) {
 }
 __name(ofDepositHtml, "ofDepositHtml");
 __name2(ofDepositHtml, "ofDepositHtml");
-async function ofSendDepositConfirm(env, r, who) {
+async function ofSendDepositConfirm(env, r, who, b) {
   await ensureGoogleTables(env);
   const account = await appSettingGet(env, "google_account") || "";
-  const subj = ofT(r.lang).depS.replace("%d", ofDateL(r.start_date, r.lang, true));
-  const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: r.to_email, cc: ofReminderTo(env), replyTo: account || null, subject: subj, html: ofDepositHtml(r) }));
+  const E = mailEdit(b, ofT(r.lang).depS.replace("%d", ofDateL(r.start_date, r.lang, true)), ofDepositHtml(r)), subj = E.subject;
+  const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: r.to_email, cc: ofReminderTo(env), replyTo: account || null, subject: subj, html: E.html }));
   if (s.ok) {
     try {
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
@@ -19665,10 +20037,21 @@ async function ofSendDepositConfirm(env, r, who) {
 }
 __name(ofSendDepositConfirm, "ofSendDepositConfirm");
 __name2(ofSendDepositConfirm, "ofSendDepositConfirm");
+function ofInfoMail(r) {
+  let ed = null;
+  try {
+    ed = r.info_edit ? JSON.parse(r.info_edit) : null;
+  } catch (e) {
+    ed = null;
+  }
+  const def = { subject: ofT(r.lang).infS.replace("%d", ofDateL(r.start_date, r.lang)), html: ofCourseInfoHtml(r.start_date, r.lang, r) };
+  return ed && ed.start === r.start_date ? Object.assign({ edited: true }, mailEdit(ed, def.subject, def.html)) : def;
+}
+__name(ofInfoMail, "ofInfoMail");
 async function ofSendCourseInfo(env, r) {
   const account = await appSettingGet(env, "google_account") || "";
-  const subj = ofT(r.lang).infS.replace("%d", ofDateL(r.start_date, r.lang));
-  const mime = ofMime({ from: account, fromName: "Nowa Mowa", to: r.to_email, cc: ofReminderTo(env), replyTo: account || null, subject: subj, html: ofCourseInfoHtml(r.start_date, r.lang, r) });
+  const IM = ofInfoMail(r), subj = IM.subject;
+  const mime = ofMime({ from: account, fromName: "Nowa Mowa", to: r.to_email, cc: ofReminderTo(env), replyTo: account || null, subject: subj, html: IM.html });
   const s = await ofGmailSend(env, mime);
   if (s.ok) await env.DB.prepare("UPDATE course_reminders SET sent_at = ?, error = NULL WHERE id = ?").bind(Math.floor(Date.now() / 1e3), r.id).run();
   else await env.DB.prepare("UPDATE course_reminders SET error = ? WHERE id = ?").bind(String(s.error).slice(0, 300), r.id).run();
