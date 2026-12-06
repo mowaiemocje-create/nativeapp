@@ -7076,8 +7076,12 @@ var worker_default = {
             await env.DB.prepare("ALTER TABLE legacy_leads ADD COLUMN dup_of INTEGER").run();
           } catch (e) {
           }
-          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads WHERE dup_of IS NULL").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", merged: r.merged ? 1 : 0, price: r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, note: r.note || "", ns_uid: r.ns_uid, age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
-          return json({ ok: true, rows });
+          const vok = await vaultOk(env, url.searchParams.get("vault"));
+          if (!vok) for (const k in LC) LC[k].forEach((c) => {
+            c.price = null;
+          });
+          const rows = ((await env.DB.prepare("SELECT * FROM legacy_leads WHERE dup_of IS NULL").all()).results || []).map((r) => ({ id: r.id, src: r.src, name: r.name || "", city: r.city || "", birth: r.birth || "", merged: r.merged ? 1 : 0, price: !vok || r.price == null ? null : Number(r.price), courses: LC[r.id] || [], place: r.place, consult: r.consult, course: r.course, kind: r.kind, note: r.note || "", ns_uid: r.ns_uid, age_course: ageAt(r.birth, r.course), age_consult: ageAt(r.birth, r.consult) }));
+          return json({ ok: true, rows, locked: !vok });
         }
         return json({ error: "Nieznana operacja" }, 404);
       }
@@ -7153,6 +7157,13 @@ var worker_default = {
             e.name = full;
           }
         });
+        const uidF = String(url.searchParams.get("uid") || "");
+        if (uidF) {
+          const ems = new Set(Object.keys(EM).filter((k) => EM[k].uid === uidF));
+          const one = E.filter((e) => String(e.uid || "") === uidF || e.email && ems.has(e.email));
+          one.sort((a, b) => a.d.localeCompare(b.d));
+          return json({ ok: true, from, to, uid: uidF, events: one });
+        }
         const yrs = [];
         for (let y = +from.slice(0, 4); y <= +to.slice(0, 4); y++) yrs.push(y);
         for (const b of BD) for (const y of yrs) {
@@ -7209,8 +7220,10 @@ var worker_default = {
             meta = JSON.parse(await appSettingGet(env, metaKey(tr)) || "{}");
           } catch (e) {
           }
+          if (!await vaultOk(env, url.searchParams.get("vault"))) return json({ ok: true, locked: true, rows: rows.map((r) => Object.assign(r, { uids: r.uids ? JSON.parse(r.uids) : [], amount: null, commission: null, pct: null })), trainers, meta: {} });
           return json({ ok: true, rows: rows.map((r) => Object.assign(r, { uids: r.uids ? JSON.parse(r.uids) : [] })), trainers, meta });
         }
+        if (!await vaultOk(env, url.searchParams.get("vault"))) return json({ error: "Sejf zablokowany \u2014 odblokuj, \u017Ceby zmienia\u0107 kwoty" }, 423);
         const b = await request.json().catch(() => ({}));
         const clean = /* @__PURE__ */ __name((r, t) => ({
           trainer: String(r.trainer || t || "").slice(0, 60),
@@ -7271,7 +7284,7 @@ var worker_default = {
             meta = JSON.parse(await appSettingGet(env, metaKey(t)) || "{}");
           } catch (e) {
           }
-          ["years", "costs", "fx"].forEach((k) => {
+          ["years", "costs", "fx", "comm", "pct_years", "pct_default", "payouts", "periods"].forEach((k) => {
             if (b[k] !== void 0) meta[k] = b[k];
           });
           await appSettingSet(env, metaKey(t), JSON.stringify(meta));
@@ -7803,12 +7816,59 @@ var worker_default = {
           return json({ ok: false, error: String(e && e.message || e) }, 500);
         }
       }
+      if (url.pathname === "/admin/vault") {
+        const q = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+        const g = /* @__PURE__ */ __name((k) => q[k] || url.searchParams.get(k), "g");
+        const who = await contactAuth(env, g("ns_token"), g("ns_email"), g("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS vault_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, email TEXT, action TEXT, ok INTEGER, ip TEXT)").run();
+        const now = Math.floor(Date.now() / 1e3), ip = request.headers.get("CF-Connecting-IP") || "", log = /* @__PURE__ */ __name((a, ok) => env.DB.prepare("INSERT INTO vault_log (at, email, action, ok, ip) VALUES (?, ?, ?, ?, ?)").bind(now, who.email || "", a, ok ? 1 : 0, ip).run(), "log");
+        const cfg = await vaultCfg(env), act = String(g("action") || "status");
+        if (act === "status") {
+          const L = cfg ? (await env.DB.prepare("SELECT at, email, action, ok, ip FROM vault_log ORDER BY id DESC LIMIT 15").all()).results || [] : [];
+          return json({ ok: true, set: !!(cfg && cfg.hash), valid: cfg && cfg.hash ? await vaultOk(env, g("vault")) : true, ttl: VAULT_TTL, log: L });
+        }
+        if (request.method !== "POST") return json({ error: "POST" }, 405);
+        if (act === "unlock") {
+          if (!cfg || !cfg.hash) return json({ error: "Sejf nie ma jeszcze has\u0142a" }, 400);
+          const fails = (await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_log WHERE action = 'unlock' AND ok = 0 AND at > ?").bind(now - 900).first() || {}).n || 0;
+          if (fails >= 8) return json({ error: "Za du\u017Co b\u0142\u0119dnych pr\xF3b \u2014 spr\xF3buj za 15 minut" }, 429);
+          const ok = await vaultHash(q.password || "", cfg.salt, cfg.iter || VAULT_ITER) === cfg.hash;
+          await log("unlock", ok);
+          if (!ok) return json({ error: "B\u0142\u0119dne has\u0142o sejfu" }, 403);
+          return json({ ok: true, token: await vaultToken(cfg, who.email), ttl: VAULT_TTL });
+        }
+        if (act === "set") {
+          const pw = String(q.password || "");
+          if (pw.length < 8) return json({ error: "Has\u0142o musi mie\u0107 co najmniej 8 znak\xF3w" }, 400);
+          if (cfg && cfg.hash && await vaultHash(q.old || "", cfg.salt, cfg.iter || VAULT_ITER) !== cfg.hash) {
+            await log("set", false);
+            return json({ error: "B\u0142\u0119dne obecne has\u0142o sejfu" }, 403);
+          }
+          const salt = vB64(crypto.getRandomValues(new Uint8Array(16))), ncfg = { salt, iter: VAULT_ITER, hash: await vaultHash(pw, salt, VAULT_ITER), at: now, by: who.email || "" };
+          await appSettingSet(env, "vault_cfg", JSON.stringify(ncfg));
+          await log(cfg ? "change" : "set", true);
+          return json({ ok: true, token: await vaultToken(ncfg, who.email), ttl: VAULT_TTL });
+        }
+        return json({ error: "Nieznana operacja" }, 400);
+      }
       if (url.pathname === "/admin/course-stats" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
         try {
-          return json(await courseStats(env, { trainer: url.searchParams.get("trainer"), country: url.searchParams.get("country") }));
+          const d = await courseStats(env, { trainer: url.searchParams.get("trainer"), country: url.searchParams.get("country") });
+          if (!await vaultOk(env, url.searchParams.get("vault"))) {
+            d.locked = true;
+            for (const c of d.courseList || []) {
+              delete c.price;
+              delete c.price_src;
+              delete c.m_price;
+              delete c.mprice;
+            }
+          }
+          return json(d);
         } catch (e) {
           return json({ ok: false, error: String(e && e.message || e) }, 500);
         }
@@ -11497,6 +11557,53 @@ async function ensureGoogleTables(env) {
   ]);
 }
 __name(ensureGoogleTables, "ensureGoogleTables");
+var VAULT_TTL = 30 * 60;
+var VAULT_ITER = 1e5;
+var vB64 = /* @__PURE__ */ __name((u8) => btoa(String.fromCharCode(...u8)), "vB64");
+var vU8 = /* @__PURE__ */ __name((b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0)), "vU8");
+var vUrl = /* @__PURE__ */ __name((b) => b.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), "vUrl");
+var vUnurl = /* @__PURE__ */ __name((b) => {
+  b = b.replace(/-/g, "+").replace(/_/g, "/");
+  while (b.length % 4) b += "=";
+  return b;
+}, "vUnurl");
+async function vaultHash(pw, salt, iter) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(pw)), "PBKDF2", false, ["deriveBits"]);
+  return vB64(new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: vU8(salt), iterations: iter }, k, 256)));
+}
+__name(vaultHash, "vaultHash");
+async function vaultCfg(env) {
+  try {
+    return JSON.parse(await appSettingGet(env, "vault_cfg") || "null");
+  } catch (e) {
+    return null;
+  }
+}
+__name(vaultCfg, "vaultCfg");
+async function vaultHmac(cfg, msg) {
+  const k = await crypto.subtle.importKey("raw", vU8(cfg.hash), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return vUrl(vB64(new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(msg)))));
+}
+__name(vaultHmac, "vaultHmac");
+async function vaultToken(cfg, email) {
+  const p = vUrl(btoa(JSON.stringify({ e: email || "", x: Math.floor(Date.now() / 1e3) + VAULT_TTL })));
+  return p + "." + await vaultHmac(cfg, p);
+}
+__name(vaultToken, "vaultToken");
+async function vaultOk(env, tok) {
+  const cfg = await vaultCfg(env);
+  if (!cfg || !cfg.hash) return true;
+  if (!tok) return false;
+  const [p, sig] = String(tok).split(".");
+  if (!p || !sig) return false;
+  if (await vaultHmac(cfg, p) !== sig) return false;
+  try {
+    return JSON.parse(atob(vUnurl(p))).x > Math.floor(Date.now() / 1e3);
+  } catch (e) {
+    return false;
+  }
+}
+__name(vaultOk, "vaultOk");
 async function appSettingGet(env, key) {
   try {
     const r = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
