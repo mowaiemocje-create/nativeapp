@@ -335,7 +335,11 @@ public class NsClient {
                 int st = c.getResponseCode();
                 String body = readBody(c);
                 if (st == 401 || st == 403) err = "AUTH";
-                else if (st < 200 || st >= 300) err = L.t("Błąd ") + st;
+                else if (st < 200 || st >= 300) {
+                    String why = "";
+                    try { why = new JSONObject(body).optString("error", ""); } catch (Exception ignored) { }
+                    err = L.t("Błąd ") + st + (why.isEmpty() ? "" : ": " + (why.length() > 160 ? why.substring(0, 160) : why)); // treść błędu z serwera — do diagnozy
+                }
                 else {
                     JSONObject d = new JSONObject(body);
                     if (!d.optBoolean("ok", false)) err = d.optString("error", L.t("Błąd serwera"));
