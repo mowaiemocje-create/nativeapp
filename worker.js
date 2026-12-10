@@ -6729,6 +6729,68 @@ var worker_default = {
           return json({ error: String(e.message || e) }, 500);
         }
       }
+      if (url.pathname === "/school-docs" || url.pathname.startsWith("/school-docs/")) {
+        const q = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+        const who = await contactAuth(env, url.searchParams.get("ns_token") || q.ns_token, url.searchParams.get("ns_email") || q.ns_email, url.searchParams.get("ns_server") || q.ns_server);
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS school_docs (sid TEXT PRIMARY KEY, data TEXT, docs TEXT, lang TEXT, sent TEXT, by_email TEXT, at INTEGER)").run();
+        if (url.pathname === "/school-docs/img" && request.method === "GET") {
+          const IMG = { building: "https://nowamowa.com/assets/rynek-wejscie.jpg", logo: "https://nowamowa.com/assets/logo-nowamowa.png" }, src = IMG[url.searchParams.get("n")];
+          if (!src) return json({ error: "Nieznany obraz" }, 404);
+          const cache = caches.default, ck = new Request(src + "#school-docs");
+          let res = await cache.match(ck);
+          if (!res) {
+            const r = await fetch(src, { cf: { cacheTtl: 86400 } });
+            if (!r.ok) return json({ error: "Nie pobrano obrazu (" + r.status + ")" }, 502);
+            res = new Response(await r.arrayBuffer(), { headers: { "Content-Type": r.headers.get("Content-Type") || "image/jpeg", "Cache-Control": "public, max-age=86400" } });
+            await cache.put(ck, res.clone());
+          }
+          const h = new Headers(res.headers);
+          h.set("Access-Control-Allow-Origin", "*");
+          return new Response(res.body, { headers: h });
+        }
+        const sid = String(url.searchParams.get("sid") || q.sid || "").slice(0, 120), now = Math.floor(Date.now() / 1e3);
+        if (!/^([0-9a-f-]{8,40}|L\d{1,9}|S:.{1,110})$/i.test(sid)) return json({ error: "Brak osoby" }, 400);
+        const J = /* @__PURE__ */ __name((x, d) => {
+          try {
+            return JSON.parse(x || "") || d;
+          } catch (e) {
+            return d;
+          }
+        }, "J");
+        const row = await env.DB.prepare("SELECT * FROM school_docs WHERE sid = ?").bind(sid).first();
+        if (request.method === "GET") return json({ ok: true, item: row ? { data: J(row.data, {}), docs: J(row.docs, {}), lang: row.lang || "en", sent: J(row.sent, []), by: row.by_email, at: row.at } : null });
+        if (url.pathname === "/school-docs/save" && request.method === "POST") {
+          const data = JSON.stringify(q.data || {}).slice(0, 2e4), docs = JSON.stringify(q.docs || {});
+          if (docs.length > 4e5) return json({ error: "Dokumenty s\u0105 za d\u0142ugie" }, 400);
+          await env.DB.prepare("INSERT INTO school_docs (sid, data, docs, lang, sent, by_email, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sid) DO UPDATE SET data = excluded.data, docs = excluded.docs, lang = excluded.lang, by_email = excluded.by_email, at = excluded.at").bind(sid, data, docs, String(q.lang || "en").slice(0, 5), row ? row.sent : "[]", who.email, now).run();
+          return json({ ok: true, at: now });
+        }
+        if (url.pathname === "/school-docs/send" && request.method === "POST") {
+          const em = /* @__PURE__ */ __name((x) => String(x || "").split(/[\s,;]+/).map((e) => e.trim()).filter(Boolean), "em"), TO = em(q.to), CC = em(q.cc), okE = /* @__PURE__ */ __name((e) => /^[^\s@,;<>]+@[^\s@,;<>]+\.[a-z]{2,}$/i.test(e), "okE");
+          if (!TO.length || ![...TO, ...CC].every(okE)) return json({ error: "Sprawd\u017A adresy e-mail odbiorc\xF3w" }, 400);
+          const subject = String(q.subject || "").slice(0, 300), html = String(q.html || "");
+          if (!subject || !html) return json({ error: "Brak tematu albo tre\u015Bci" }, 400);
+          const pdf = typeof q.pdf === "string" && /^[A-Za-z0-9+/=\s]+$/.test(q.pdf) && q.pdf.length < 12e6 ? q.pdf.replace(/\s+/g, "") : null;
+          await ensureGoogleTables(env);
+          const account = await appSettingGet(env, "google_account") || "";
+          if (q.cc_me && !CC.includes(who.email)) CC.push(who.email);
+          const r = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: TO.join(", "), cc: CC.length ? CC.join(", ") : null, replyTo: who.email, subject, html, pdf, filename: String(q.filename || "dokumenty.pdf").replace(/[^\p{L}\p{N}._ -]+/gu, "-").slice(0, 120) }));
+          if (!r.ok) return json({ error: r.error || "Nie wys\u0142ano maila" }, 502);
+          try {
+            await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
+            await env.DB.prepare("INSERT INTO email_log (ns_student_id, to_email, subject, sent_by, gmail_id, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(/^[0-9a-f-]{8,40}$/i.test(sid) ? sid : "", TO.join(", "), subject, who.email, r.id || "", now).run();
+          } catch (e) {
+          }
+          const sent = J(row && row.sent, []);
+          sent.push({ t: now, to: TO.join(", "), cc: CC.join(", "), subject, by: who.email });
+          if (row) await env.DB.prepare("UPDATE school_docs SET sent = ? WHERE sid = ?").bind(JSON.stringify(sent.slice(-30)), sid).run();
+          else await env.DB.prepare("INSERT INTO school_docs (sid, data, docs, lang, sent, by_email, at) VALUES (?, '{}', '{}', 'en', ?, ?, ?)").bind(sid, JSON.stringify(sent), who.email, now).run();
+          return json({ ok: true, sent: sent.slice(-30) });
+        }
+        return json({ error: "Nieznana operacja" }, 404);
+      }
       if (url.pathname.startsWith("/photos") || url.pathname.startsWith("/person-links")) {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
