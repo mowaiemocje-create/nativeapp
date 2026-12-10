@@ -317,6 +317,9 @@ public class NsClient {
         try { return parseFix(new JSONArray(s)); } catch (Exception e) { return null; }
     }
 
+    /** gdy lista KOREKTA przyszła z zapasu (wprost z NS) — powód awarii szybkiego źródła; null = z serwera */
+    public static volatile String lastFixFallback = null;
+
     public static void fetchNeedsCorrection(String token, String email, boolean force, FixCallback cb) {
         FAST.execute(() -> {
             java.util.List<FixEntry> list = new java.util.ArrayList<>();
@@ -327,7 +330,7 @@ public class NsClient {
                         + "&ns_server=new" + (force ? "&force=1" : "");
                 HttpURLConnection c = (HttpURLConnection) new URL("https://newspeech-backend.mowaiemocje.workers.dev/needs-correction/from-ns?" + q).openConnection();
                 c.setConnectTimeout(15000);
-                c.setReadTimeout(30000);
+                c.setReadTimeout(60000); // pierwsze pobranie u kursanta z długą historią może trwać dłużej
                 c.setRequestProperty("Accept", "application/json");
                 int st = c.getResponseCode();
                 String body = readBody(c);
@@ -346,9 +349,10 @@ public class NsClient {
                 err = L.t("Brak połączenia z serwerem");
             }
             // szybkie zrodlo nie dziala (np. blad 500 bazy) — lista wprost z NewSpeech
+            lastFixFallback = null;
             if (err != null && !"AUTH".equals(err)) {
                 java.util.List<FixEntry> fb = fixFromNs(token, email);
-                if (!fb.isEmpty() || nsReachable(token, email)) { list.clear(); list.addAll(fb); err = null; }
+                if (!fb.isEmpty() || nsReachable(token, email)) { list.clear(); list.addAll(fb); lastFixFallback = err; err = null; }
             }
             final String fErr = err;
             MAIN.post(() -> cb.done(list, fErr));
@@ -531,7 +535,7 @@ public class NsClient {
     // Zapas dla listy KOREKTA: odrzucone (i jeszcze nie poprawione) nagrania wprost z NS
     private static java.util.List<FixEntry> fixFromNs(String token, String email) {
         java.util.List<FixEntry> list = new java.util.ArrayList<>();
-        for (JSONObject o : nsRecords(token, email, null, 3)) {
+        for (JSONObject o : nsRecords(token, email, null, 60)) { // cała historia (do 6000 nagrań), nie tylko ostatnie 300 — inaczej starsze korekty znikały
             if (!has(o, "reviewed_at") || o.optBoolean("is_correct", true) || pendingReReview(o)) continue;
             if (o.isNull("is_correct")) continue;
             FixEntry fe = new FixEntry();

@@ -2724,7 +2724,8 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
             fixListCache = list; updateBadges(); renderCoach();
             fixListCacheAt = System.currentTimeMillis();
             fillFixList(c, list);
-            TextView upd = Ui.text(this, L.t("Zaktualizowano ") + new java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new java.util.Date()) + L.t(" · odświeża się co minutę"), 10f, R.color.pr_muted);
+            String fbNote = NsClient.lastFixFallback == null ? "" : "\n⚠ " + L.t("lista wprost z NS (serwer: ") + NsClient.lastFixFallback + ")";
+            TextView upd = Ui.text(this, L.t("Zaktualizowano ") + new java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new java.util.Date()) + L.t(" · odświeża się co minutę") + fbNote, 10f, R.color.pr_muted);
             upd.setGravity(android.view.Gravity.CENTER);
             c.addView(upd);
         });
