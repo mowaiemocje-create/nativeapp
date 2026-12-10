@@ -8882,7 +8882,7 @@ var worker_default = {
           const o = { student_id: g.student_id, name: g.name, pending: g.n, app: !!lu, in_app: 0, missing: [], seen_at: null };
           if (lu) {
             const want = (g.ids || []).map((x) => String(x.id));
-            const have = /* @__PURE__ */ __name(async () => new Set(((await env.DB.prepare("SELECT ns_record_id FROM needs_correction_cache WHERE user_id = ?").bind(lu.id).all()).results || []).map((r) => String(r.ns_record_id))), "have");
+            const have = /* @__PURE__ */ __name(async () => new Set(((await env.DB.prepare("SELECT ns_record_id FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?))").bind(lu.id, lu.email).all()).results || []).map((r) => String(r.ns_record_id))), "have");
             let H = await have();
             if (want.some((id) => !H.has(id))) {
               try {
@@ -8923,14 +8923,19 @@ var worker_default = {
           await syncNeedsCorrectionFromPostgres(env, lu.id, lu.email);
         } catch (e) {
         }
-        const rs = (await env.DB.prepare("SELECT ns_record_id FROM needs_correction_cache WHERE user_id = ?").bind(lu.id).all()).results || [];
+        const rs = (await env.DB.prepare("SELECT ns_record_id FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?))").bind(lu.id, lu.email).all()).results || [];
         const st = await env.DB.prepare("SELECT last_synced_at FROM needs_correction_sync_state WHERE user_id = ?").bind(lu.id).first();
         let seen = null;
         try {
           seen = await env.DB.prepare("SELECT at, n, ua FROM fix_app_seen WHERE user_id = ?").bind(lu.id).first();
         } catch (e) {
         }
-        return json({ ok: true, app: true, email: em, app_email: lu.email, ids: rs.map((r) => String(r.ns_record_id)), synced_at: st ? st.last_synced_at : null, app_seen_at: seen ? seen.at : null, app_seen_n: seen ? seen.n : null, app_ua: seen ? seen.ua : null });
+        let appErr = null;
+        try {
+          appErr = await env.DB.prepare("SELECT at, err, ua FROM fix_app_err WHERE email = ?").bind(String(em).toLowerCase()).first();
+        } catch (e) {
+        }
+        return json({ ok: true, app: true, app_error: appErr || null, email: em, app_email: lu.email, ids: rs.map((r) => String(r.ns_record_id)), synced_at: st ? st.last_synced_at : null, app_seen_at: seen ? seen.at : null, app_seen_n: seen ? seen.n : null, app_ua: seen ? seen.ua : null });
       }
       if (url.pathname === "/pending-corrections" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -9031,37 +9036,12 @@ var worker_default = {
       if (url.pathname === "/needs-correction/from-ns" && request.method === "GET") {
         const user = await requireNsBridgeUser(request, env);
         if (!user) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS" }, 401);
-        const syncState = await env.DB.prepare(
-          "SELECT last_synced_at FROM needs_correction_sync_state WHERE user_id = ?"
-        ).bind(user.id).first();
-        const ageMs = syncState ? Date.now() - syncState.last_synced_at * 1e3 : Infinity;
-        const forceRefresh = url.searchParams.get("force") === "1";
-        if (!syncState) {
-          await syncNeedsCorrectionFromPostgres(env, user.id, user.email);
-        } else if (forceRefresh || ageMs > 12e4) {
-          speedLater(syncNeedsCorrectionFromPostgres(env, user.id, user.email));
-        }
-        const { results } = await env.DB.prepare(
-          "SELECT * FROM needs_correction_cache WHERE user_id = ? ORDER BY COALESCE(recorded_at, reviewed_at) ASC"
-        ).bind(user.id).all();
         try {
-          const nowS = Math.floor(Date.now() / 1e3);
-          if (!globalThis.__FIXSEEN) globalThis.__FIXSEEN = {};
-          if (!(globalThis.__FIXSEEN[user.id] > nowS - 600)) {
-            globalThis.__FIXSEEN[user.id] = nowS;
-            await env.DB.prepare("CREATE TABLE IF NOT EXISTS fix_app_seen (user_id INTEGER PRIMARY KEY, at INTEGER, n INTEGER, ua TEXT)").run();
-            await env.DB.prepare("INSERT INTO fix_app_seen (user_id, at, n, ua) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET at = excluded.at, n = excluded.n, ua = excluded.ua").bind(user.id, nowS, results.length, String(request.headers.get("User-Agent") || "").slice(0, 120)).run();
-          }
+          return await needsCorrectionFromNs(request, env, url, user);
         } catch (e) {
+          await fixAppErrLog(env, user.email, String(e && e.message || e), request);
+          return json({ ok: false, error: "B\u0142\u0105d serwera: " + String(e && e.message || e).slice(0, 200) }, 500);
         }
-        return json({
-          ok: true,
-          count: results.length,
-          // recorded_at = kiedy przyszla AKTUALNA wersja nagrania (unix, s); first_sent_at = pierwsze wyslanie;
-          // record_date = dzien w NS; review_details = komentarz trenera; not_counted = trener uznal nagranie
-          // za te sama sytuacje / ponownie wyslane (komentarz zaczyna sie od 🚫) — NIE wliczone do harmonogramu
-          entries: results.map(correctionEntryOut)
-        });
       }
       if (url.pathname === "/harmonogram-stats/from-ns" && request.method === "GET") {
         const user = await requireNsBridgeUser(request, env);
@@ -9563,6 +9543,8 @@ __name2(validateNsTokenRemote, "validateNsTokenRemote");
 async function getOrCreateUserByNsEmail(env, nsEmail, nsName) {
   let user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(nsEmail).first();
   if (user) return user;
+  user = await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = LOWER(?) ORDER BY id LIMIT 1").bind(nsEmail).first();
+  if (user) return user;
   const result = await env.DB.prepare(
     `INSERT INTO users (email, password_hash, role, name, active, created_at)
      VALUES (?, ?, 'student', ?, 1, unixepoch())`
@@ -9629,6 +9611,55 @@ async function ensureNcDetailsColumn(env) {
 }
 __name(ensureNcDetailsColumn, "ensureNcDetailsColumn");
 __name2(ensureNcDetailsColumn, "ensureNcDetailsColumn");
+async function fixAppErrLog(env, email, msg, request) {
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS fix_app_err (email TEXT PRIMARY KEY, at INTEGER, err TEXT, ua TEXT)").run();
+    await env.DB.prepare("INSERT INTO fix_app_err (email, at, err, ua) VALUES (?,?,?,?) ON CONFLICT(email) DO UPDATE SET at = excluded.at, err = excluded.err, ua = excluded.ua").bind(String(email || "").toLowerCase(), Math.floor(Date.now() / 1e3), String(msg).slice(0, 300), String(request && request.headers.get("User-Agent") || "").slice(0, 120)).run();
+  } catch (e2) {
+  }
+}
+__name(fixAppErrLog, "fixAppErrLog");
+__name2(fixAppErrLog, "fixAppErrLog");
+async function needsCorrectionFromNs(request, env, url, user) {
+  const syncState = await env.DB.prepare(
+    "SELECT last_synced_at FROM needs_correction_sync_state WHERE user_id = ?"
+  ).bind(user.id).first();
+  const ageMs = syncState ? Date.now() - syncState.last_synced_at * 1e3 : Infinity;
+  const forceRefresh = url.searchParams.get("force") === "1";
+  const syncErr = /* @__PURE__ */ __name((e) => fixAppErrLog(env, user.email, "sync: " + String(e && e.message || e), request), "syncErr");
+  if (!syncState) {
+    try {
+      await syncNeedsCorrectionFromPostgres(env, user.id, user.email);
+    } catch (e) {
+      await syncErr(e);
+    }
+  } else if (forceRefresh || ageMs > 12e4) {
+    speedLater(syncNeedsCorrectionFromPostgres(env, user.id, user.email).catch(syncErr));
+  }
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?)) ORDER BY COALESCE(recorded_at, reviewed_at) ASC"
+  ).bind(user.id, user.email).all();
+  try {
+    const nowS = Math.floor(Date.now() / 1e3);
+    if (!globalThis.__FIXSEEN) globalThis.__FIXSEEN = {};
+    if (!(globalThis.__FIXSEEN[user.id] > nowS - 600)) {
+      globalThis.__FIXSEEN[user.id] = nowS;
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS fix_app_seen (user_id INTEGER PRIMARY KEY, at INTEGER, n INTEGER, ua TEXT)").run();
+      await env.DB.prepare("INSERT INTO fix_app_seen (user_id, at, n, ua) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET at = excluded.at, n = excluded.n, ua = excluded.ua").bind(user.id, nowS, results.length, String(request.headers.get("User-Agent") || "").slice(0, 120)).run();
+    }
+  } catch (e) {
+  }
+  return json({
+    ok: true,
+    count: results.length,
+    // recorded_at = kiedy przyszla AKTUALNA wersja nagrania (unix, s); first_sent_at = pierwsze wyslanie;
+    // record_date = dzien w NS; review_details = komentarz trenera; not_counted = trener uznal nagranie
+    // za te sama sytuacje / ponownie wyslane (komentarz zaczyna sie od 🚫) — NIE wliczone do harmonogramu
+    entries: results.map(correctionEntryOut)
+  });
+}
+__name(needsCorrectionFromNs, "needsCorrectionFromNs");
+__name2(needsCorrectionFromNs, "needsCorrectionFromNs");
 async function syncNeedsCorrectionFromPostgres(env, localUserId, nsEmail) {
   await ensureNcDetailsColumn(env);
   const pgClient = new Client({ connectionString: env.HYPERDRIVE.connectionString });
@@ -9693,11 +9724,13 @@ async function syncNeedsCorrectionFromPostgres(env, localUserId, nsEmail) {
       return ncKey(rec.ns_record_id, rec.category_name, ts(rec.reviewed_at), ts(rec.recorded_at), ts(rec.first_sent_at), rd, JSON.stringify(rec.weak_areas), rec.review_details);
     }).sort().join(";");
     const { results: oldRows } = await env.DB.prepare(
-      "SELECT ns_record_id, category_name, reviewed_at, recorded_at, first_sent_at, record_date, weak_areas, review_details FROM needs_correction_cache WHERE user_id = ?"
-    ).bind(localUserId).all();
+      // ten sam kursant może mieć w D1 kilka kont różniących się wielkością liter w e-mailu (Jan@… / jan@…) —
+      // lista KOREKTA jest wspólna dla nich wszystkich, inaczej nagrania „przyklejały się” do starszego konta
+      "SELECT ns_record_id, category_name, reviewed_at, recorded_at, first_sent_at, record_date, weak_areas, review_details FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?))"
+    ).bind(localUserId, nsEmail).all();
     const oldSig = (oldRows || []).map((r) => ncKey(r.ns_record_id, r.category_name, r.reviewed_at, r.recorded_at, r.first_sent_at, r.record_date, r.weak_areas, r.review_details)).sort().join(";");
     const ncUnchanged = newSig === oldSig;
-    const stmts = ncUnchanged ? [] : [env.DB.prepare("DELETE FROM needs_correction_cache WHERE user_id = ?").bind(localUserId)];
+    const stmts = ncUnchanged ? [] : [env.DB.prepare("DELETE FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?))").bind(localUserId, nsEmail)];
     for (const rec of ncUnchanged ? [] : byRecord.values()) {
       const reviewedTs = rec.reviewed_at ? Math.floor(new Date(rec.reviewed_at).getTime() / 1e3) : null;
       const recordedTs = rec.recorded_at ? Math.floor(new Date(rec.recorded_at).getTime() / 1e3) : null;
@@ -9707,7 +9740,7 @@ async function syncNeedsCorrectionFromPostgres(env, localUserId, nsEmail) {
         `INSERT INTO needs_correction_cache (user_id, ns_record_id, category_name, reviewed_at, recorded_at, first_sent_at, record_date, weak_areas, all_good, synced_at, review_details)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(ns_record_id) DO UPDATE SET
-           category_name=excluded.category_name, reviewed_at=excluded.reviewed_at,
+           user_id=excluded.user_id, category_name=excluded.category_name, reviewed_at=excluded.reviewed_at,
            recorded_at=excluded.recorded_at, first_sent_at=excluded.first_sent_at, record_date=excluded.record_date,
            weak_areas=excluded.weak_areas, all_good=excluded.all_good, synced_at=excluded.synced_at, review_details=excluded.review_details`
       ).bind(localUserId, rec.ns_record_id, rec.category_name, reviewedTs, recordedTs, firstSentTs, recordDate, JSON.stringify(rec.weak_areas), rec.weak_areas.length === 0 && !isNotCountedReview(rec.review_details) ? 1 : 0, Math.floor(Date.now() / 1e3), rec.review_details || null));
@@ -23934,7 +23967,7 @@ async function handleStudentHome(request, env, url, ctx) {
       const syncState = await env.DB.prepare("SELECT last_synced_at FROM needs_correction_sync_state WHERE user_id = ?").bind(u.id).first();
       if (!syncState) await syncNeedsCorrectionFromPostgres(env, u.id, u.email);
       else if (Date.now() - syncState.last_synced_at * 1e3 > 12e4) speedLater(syncNeedsCorrectionFromPostgres(env, u.id, u.email));
-      const { results } = await env.DB.prepare("SELECT * FROM needs_correction_cache WHERE user_id = ? ORDER BY COALESCE(recorded_at, reviewed_at) ASC").bind(u.id).all();
+      const { results } = await env.DB.prepare("SELECT * FROM needs_correction_cache WHERE user_id = ? OR user_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?)) ORDER BY COALESCE(recorded_at, reviewed_at) ASC").bind(u.id, u.email).all();
       out.corrections = { count: results.length, entries: results.map(correctionEntryOut) };
     } catch (e) {
     }
