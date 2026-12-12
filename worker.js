@@ -6373,8 +6373,8 @@ var worker_default = {
         const sid = String(url.searchParams.get("student_id") || "");
         if (!/^[A-Za-z0-9-]{1,64}$/.test(sid)) return json({ error: "Brak student_id" }, 400);
         try {
-          const t = await bkCollect(env, sid);
-          return json({ ok: true, tabs: t.map((x) => ({ name: x[0], rows: x[1] })) });
+          const t = await bkCollect(env, sid), vok = await vaultOk(env, url.searchParams.get("vault"));
+          return json({ ok: true, locked: !vok, tabs: t.map((x) => ({ name: x[0], rows: vok ? x[1] : moneyStripRows(x[1]) })) });
         } catch (e) {
           return json({ error: String(e && e.message || e) }, 500);
         }
@@ -6383,6 +6383,7 @@ var worker_default = {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (!await vaultOk(env, url.searchParams.get("vault"))) return json({ error: "Kopia zawiera ceny i kwoty \u2014 otw\xF3rz sejf w panelu (\u{1F4C8} Statystyki i finanse) i pobierz jeszcze raz" }, 423);
         const day = String(url.searchParams.get("day") || ""), fs = String(url.searchParams.get("f") || "");
         if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^[a-z0-9-]+$/.test(fs)) return json({ error: "Z\u0142y plik" }, 400);
         const resp = await bkFileResponse(env, day, fs);
@@ -6394,6 +6395,7 @@ var worker_default = {
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
         const day = String(url.searchParams.get("day") || "");
         if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "Z\u0142y dzie\u0144" }, 400);
+        if (!await vaultOk(env, url.searchParams.get("vault"))) return json({ error: "Kopia zawiera ceny i kwoty \u2014 otw\xF3rz sejf w panelu (\u{1F4C8} Statystyki i finanse) i pobierz jeszcze raz" }, 423);
         const resp = await bkXlsxResponse(env, day);
         return resp || json({ error: "Nie ma kopii z tego dnia" }, 404);
       }
@@ -6724,10 +6726,439 @@ var worker_default = {
         const sid = String(url.searchParams.get("student_id") || "");
         if (!/^[0-9a-f-]{8,40}$/i.test(sid)) return json({ error: "Brak kursanta" }, 400);
         try {
-          return json(await courseInfo(env, sid));
+          const ci = await courseInfo(env, sid);
+          if (!await vaultOk(env, url.searchParams.get("vault"))) {
+            ci.price_locked = true;
+            ci.courses = (ci.courses || []).map(ciNoMoney);
+          }
+          return json(ci);
         } catch (e) {
           return json({ error: String(e.message || e) }, 500);
         }
+      }
+      if (url.pathname === "/materials" || url.pathname.startsWith("/materials/")) {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        const R2 = env.RECORDINGS, KEYOK = /* @__PURE__ */ __name((k) => /^materialy\/[A-Za-z0-9._\/-]{1,180}$/.test(String(k || "")) && !String(k).includes(".."), "KEYOK");
+        const listAll = /* @__PURE__ */ __name(async () => {
+          const out = [];
+          let cur;
+          do {
+            const r = await R2.list({ prefix: "materialy/", cursor: cur, include: ["customMetadata", "httpMetadata"] });
+            out.push(...r.objects);
+            cur = r.truncated ? r.cursor : null;
+          } while (cur);
+          return out;
+        }, "listAll");
+        if (url.pathname === "/materials" && request.method === "GET") {
+          let L = await listAll(), seeded = 0;
+          if (env.ASSETS) {
+            try {
+              const mt = await env.ASSETS.fetch(new Request(new URL("/materialy/index.json", url.origin))), txt = await mt.text();
+              let h = 0;
+              for (let i = 0; i < txt.length; i++) h = h * 31 + txt.charCodeAt(i) | 0;
+              if (await appSettingGet(env, "materials_manifest") !== String(h)) {
+                const man = JSON.parse(txt), have = {};
+                L.forEach((o) => {
+                  have[o.key] = o;
+                });
+                for (const m of man) {
+                  const md = { title: m.title || "", cat: m.cat || "", lang: m.lang || "", order: String(m.order || 0), by: "start" }, ex = have[m.key];
+                  if (!ex) {
+                    const r = await env.ASSETS.fetch(new Request(new URL("/" + m.key, url.origin)));
+                    if (!r.ok) continue;
+                    await R2.put(m.key, await r.arrayBuffer(), { httpMetadata: { contentType: "application/pdf" }, customMetadata: md });
+                    seeded++;
+                  } else if ((ex.customMetadata || {}).by === "start" && ["title", "cat", "lang", "order"].some((k) => String((ex.customMetadata || {})[k] || "") !== md[k])) {
+                    const o = await R2.get(m.key);
+                    if (o) {
+                      await R2.put(m.key, await o.arrayBuffer(), { httpMetadata: o.httpMetadata, customMetadata: md });
+                      seeded++;
+                    }
+                  }
+                }
+                await appSettingSet(env, "materials_manifest", String(h));
+                L = await listAll();
+              }
+            } catch (e) {
+            }
+          }
+          return json({ ok: true, seeded, admin: !!who.admin, items: L.map((o) => ({ key: o.key, size: o.size, at: o.uploaded, title: (o.customMetadata || {}).title || o.key.split("/").pop(), cat: (o.customMetadata || {}).cat || "inne", lang: (o.customMetadata || {}).lang || "", order: Number((o.customMetadata || {}).order) || 9999 })).sort((a, b2) => a.order - b2.order || a.title.localeCompare(b2.title)) });
+        }
+        if (url.pathname === "/materials/file" && request.method === "GET") {
+          const k = url.searchParams.get("key");
+          if (!KEYOK(k)) return json({ error: "Z\u0142y plik" }, 400);
+          const o = await R2.get(k);
+          if (!o) return json({ error: "Nie ma takiego pliku" }, 404);
+          return new Response(o.body, { headers: { "Content-Type": o.httpMetadata && o.httpMetadata.contentType || "application/pdf", "Content-Disposition": 'inline; filename="' + k.split("/").pop() + '"', "Cache-Control": "private, max-age=600", "Access-Control-Allow-Origin": "*" } });
+        }
+        if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (url.pathname === "/materials/upload" && request.method === "POST") {
+          const buf = await request.arrayBuffer();
+          if (!buf.byteLength || buf.byteLength > 40 * 1024 * 1024) return json({ error: "Plik pusty albo za du\u017Cy (maks. 40 MB)" }, 400);
+          const cat = String(url.searchParams.get("cat") || "inne").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 30) || "inne", lang = String(url.searchParams.get("lang") || "").toLowerCase().replace(/[^a-z]/g, "").slice(0, 3);
+          const nm = String(url.searchParams.get("name") || "plik.pdf").normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/ł/g, "l").replace(/Ł/g, "L").replace(/[^A-Za-z0-9._-]+/g, "_").slice(-80) || "plik.pdf";
+          const key = "materialy/" + cat + "/" + (lang ? lang + "/" : "") + Date.now().toString(36) + "_" + nm, ct = request.headers.get("Content-Type") || (/\.pdf$/i.test(nm) ? "application/pdf" : "application/octet-stream");
+          await R2.put(key, buf, { httpMetadata: { contentType: ct }, customMetadata: { title: String(url.searchParams.get("title") || nm).slice(0, 160), cat, lang, order: String(Date.now() % 1e9), by: who.email } });
+          return json({ ok: true, key });
+        }
+        const b = await request.json().catch(() => ({}));
+        if (url.pathname === "/materials/meta" && request.method === "POST") {
+          if (!KEYOK(b.key)) return json({ error: "Z\u0142y plik" }, 400);
+          const o = await R2.get(b.key);
+          if (!o) return json({ error: "Nie ma takiego pliku" }, 404);
+          const md = Object.assign({}, o.customMetadata || {}, { title: String(b.title != null ? b.title : (o.customMetadata || {}).title || "").slice(0, 160), cat: String(b.cat || (o.customMetadata || {}).cat || "inne").slice(0, 30), lang: String(b.lang != null ? b.lang : (o.customMetadata || {}).lang || "").slice(0, 3) });
+          await R2.put(b.key, await o.arrayBuffer(), { httpMetadata: o.httpMetadata, customMetadata: md });
+          return json({ ok: true });
+        }
+        if (url.pathname === "/materials/delete" && request.method === "POST") {
+          if (!KEYOK(b.key)) return json({ error: "Z\u0142y plik" }, 400);
+          await R2.delete(b.key);
+          return json({ ok: true });
+        }
+        return json({ error: "Nieznana operacja" }, 404);
+      }
+      if (url.pathname === "/today" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        const d = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("date") || "") ? url.searchParams.get("date") : new Date(Date.now() + 36e5).toISOString().slice(0, 10);
+        const add = /* @__PURE__ */ __name((x, n) => ofAddDays(x, n), "add"), q = /* @__PURE__ */ __name(async (sql, ...a) => {
+          try {
+            return (await env.DB.prepare(sql).bind(...a).all()).results || [];
+          } catch (e) {
+            return [];
+          }
+        }, "q");
+        const ck = new Request("https://today.cache/v4/" + d), cache = caches.default;
+        let base = null;
+        if (!url.searchParams.get("fresh")) {
+          const hit = await cache.match(ck);
+          if (hit) base = await hit.json().catch(() => null);
+        }
+        if (!base) {
+          const cand = /* @__PURE__ */ new Set();
+          try {
+            const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+            await pg.connect();
+            try {
+              for (const r of (await pg.query(`SELECT DISTINCT student_id::text AS uid FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id IS NOT NULL AND ((date::date BETWEEN $1::date AND $2::date) OR (created_at::date BETWEEN $1::date AND $3::date)) LIMIT 60`, [add(d, -21), add(d, 3), add(d, 2)])).rows) cand.add(r.uid);
+            } finally {
+              try {
+                await pg.end();
+              } catch (e) {
+              }
+            }
+          } catch (e) {
+          }
+          for (const r of await q("SELECT DISTINCT uid FROM course_len WHERE COALESCE(hidden, 0) = 0 AND ((dates LIKE ?) OR (cstart IS NOT NULL AND cstart <= ? AND COALESCE(NULLIF(cend, ''), cstart) >= ?))", "%" + d + "%", d, d)) if (/^[0-9a-f-]{8,40}$/i.test(String(r.uid))) cand.add(String(r.uid));
+          const RES = (await q("SELECT id, to_email, student_name, start_date, days, gcal_days, sys, kind, status FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND substr(start_date, 1, 10) BETWEEN ? AND ?", add(d, -21), d)).filter((r) => !/rezyg|odwo|cancel/i.test(String(r.status || ""))).map((r) => Object.assign(r, { start_date: String(r.start_date).slice(0, 10) }));
+          const CTR = await q("SELECT uid, kind, start, end_date, days, email, name FROM course_contract WHERE substr(start, 1, 10) BETWEEN ? AND ?", add(d, -40), d);
+          const ctDays = /* @__PURE__ */ __name((c) => {
+            const st = String(c.start).slice(0, 10), en = /^\d{4}-\d{2}-\d{2}/.test(String(c.end_date || "")) ? String(c.end_date).slice(0, 10) : null;
+            if (Number(c.days) > 0) return Number(c.days);
+            if (en) {
+              let n = 0, x = st;
+              while (x <= en && n < 60) {
+                if ((/* @__PURE__ */ new Date(x + "T12:00:00Z")).getUTCDay() !== 0) n++;
+                x = add(x, 1);
+              }
+              return n;
+            }
+            return 0;
+          }, "ctDays");
+          RES.forEach((r) => {
+            const em = String(r.to_email || "").toLowerCase(), c = CTR.filter((c2) => String(c2.email || "").toLowerCase() === em && Math.abs(Date.parse(String(c2.start).slice(0, 10)) - Date.parse(r.start_date)) <= 30 * 864e5)[0];
+            r.days = c && ctDays(c) || Number(r.days) || Number(r.gcal_days) || (r.kind === "fluency" ? 3 : 5);
+            r.days_src = c && ctDays(c) ? "umowa" : Number(r.days) ? "rezerwacja" : Number(r.gcal_days) ? "kalendarz" : "domy\u015Blnie";
+            if (c) r.ct_uid = c.uid;
+          });
+          CTR.forEach((c) => {
+            const em = String(c.email || "").toLowerCase();
+            if (RES.some((r) => String(r.to_email || "").toLowerCase() === em && Math.abs(Date.parse(String(c.start).slice(0, 10)) - Date.parse(r.start_date)) <= 30 * 864e5)) return;
+            const n = ctDays(c);
+            if (!n) return;
+            RES.push({ id: null, to_email: c.email || "", student_name: c.name || "", start_date: String(c.start).slice(0, 10), days: n, days_src: "umowa", sys: "", kind: /upł|fluen/i.test(String(c.kind || "")) ? "fluency" : "", status: "umowa", ct_uid: c.uid });
+          });
+          const people = [];
+          for (const uid of [...cand].slice(0, 45)) {
+            let ci;
+            try {
+              ci = await courseInfo(env, uid);
+            } catch (e) {
+              continue;
+            }
+            const L = (ci.courses || []).filter((c) => !c.hidden).map(ciNoMoney);
+            for (const c of L) {
+              const ds = (c.dates || []).map((x) => String(x).slice(0, 10)).sort();
+              let from, to, idx = -1;
+              if (ds.length) {
+                idx = ds.indexOf(d);
+                from = ds[0];
+                to = ds[ds.length - 1];
+                if (idx < 0) continue;
+              } else {
+                from = c.cstart || c.stay && c.stay.from || c.fl_from || null;
+                to = c.cend || c.stay && c.stay.to || c.fl_to || (from && c.days ? add(from, Math.max(1, c.days) - 1) : from);
+                if (!from || d < String(from).slice(0, 10) || d > String(to || from).slice(0, 10)) continue;
+                idx = Math.round((Date.parse(d) - Date.parse(String(from).slice(0, 10))) / 864e5);
+              }
+              people.push({ uid, created: c.created, sys: c.sys, no: c.no, kind: c.kind || c.m_kind || "", day: idx + 1, ndays: ds.length || c.days || null, from, to, courses: L });
+            }
+          }
+          const resDays = /* @__PURE__ */ __name((r) => {
+            const out = [];
+            let x = String(r.start_date).slice(0, 10);
+            const n = Math.max(1, Number(r.days) || 1);
+            for (let k = 0; out.length < n && k < 60; k++) {
+              if ((/* @__PURE__ */ new Date(x + "T12:00:00Z")).getUTCDay() !== 0) out.push(x);
+              x = add(x, 1);
+            }
+            return out;
+          }, "resDays");
+          const resAct = RES.map((r) => ({ r, ds: resDays(r) })).filter((o) => o.ds.includes(d));
+          if (resAct.length) {
+            let em = {};
+            try {
+              const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+              await pg.connect();
+              try {
+                for (const u of (await pg.query(`SELECT id::text AS id, LOWER(email) AS email FROM users WHERE LOWER(email) = ANY($1::text[])`, [resAct.map((o) => String(o.r.to_email || "").toLowerCase())])).rows) em[u.email] = u.id;
+              } finally {
+                try {
+                  await pg.end();
+                } catch (e) {
+                }
+              }
+            } catch (e) {
+            }
+            for (const o of resAct) {
+              const uid = em[String(o.r.to_email || "").toLowerCase()] || (/^[0-9a-f-]{8,40}$/i.test(String(o.r.ct_uid || "")) ? String(o.r.ct_uid) : null);
+              if (uid && people.some((p) => p.uid === uid)) continue;
+              let L = [];
+              if (uid) {
+                try {
+                  L = ((await courseInfo(env, uid)).courses || []).filter((c) => !c.hidden).map(ciNoMoney);
+                } catch (e) {
+                }
+              }
+              people.push({ uid, res_id: o.r.id, days_src: o.r.days_src, created: null, sys: o.r.sys || (o.r.kind === "fluency" ? "" : "BASIC"), no: o.r.kind === "fluency" ? 2 : 1, kind: o.r.kind || "", day: o.ds.indexOf(d) + 1, ndays: o.ds.length, from: o.ds[0], to: o.ds[o.ds.length - 1], res_dates: o.ds, name0: o.r.student_name || o.r.to_email || "", email0: o.r.to_email || "", courses: L });
+            }
+          }
+          base = { people, res: RES };
+          if (people.length || cand.size) {
+            const names = {};
+            try {
+              const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+              await pg.connect();
+              try {
+                for (const u of (await pg.query(`SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, LOWER(COALESCE(email,'')) AS email FROM users WHERE id::text = ANY($1::text[])`, [people.map((p) => p.uid).filter(Boolean)])).rows) names[u.id] = u;
+              } finally {
+                try {
+                  await pg.end();
+                } catch (e) {
+                }
+              }
+            } catch (e) {
+            }
+            people.forEach((p) => {
+              p.name = (names[p.uid] || {}).name || p.name0 || "";
+              p.email = (names[p.uid] || {}).email || p.email0 || "";
+            });
+          }
+          await cache.put(ck, new Response(JSON.stringify(base), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=300" } }));
+        }
+        const t0 = Math.floor(Date.parse(d + "T00:00:00Z") / 1e3) - 3600, t1 = t0 + 86400;
+        const cons = await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ? ORDER BY start_at", t0, t1);
+        const calls = await q("SELECT id, ns_student_id, student_name, day, time, note, trainer_email, called FROM call_days WHERE day = ? ORDER BY time", d);
+        const PU = base.people.map((p) => p.uid).filter(Boolean);
+        const cards = {};
+        if (PU.length) for (const r of await q("SELECT sid, ckey, card FROM course_tasks WHERE sid IN (" + PU.map(() => "?").join(",") + ")", ...PU)) {
+          try {
+            const c = JSON.parse(r.card || "{}"), D = c.days || {};
+            let n = 0, today = 0;
+            Object.keys(D).forEach((k) => {
+              const dn = (D[k] || {}).done || {}, m = Object.keys(dn).filter((id) => !(dn[id] || {}).plan).length;
+              n += m;
+              if ((c.dates || [])[Number(k) - 1] === d) today = m;
+            });
+            cards[r.sid + "|" + r.ckey] = { n, today };
+          } catch (e) {
+          }
+        }
+        return json({ ok: true, date: d, people: base.people.map((p) => Object.assign({}, p, { card: cards[p.uid + "|" + p.created] || null })), res: base.res, consults: cons.map((c) => ({ id: c.id, name: c.name, email: c.email, time: new Date(c.start_at * 1e3 + 36e5).toISOString().slice(11, 16), minutes: c.minutes, mode: c.mode, status: c.status })), calls });
+      }
+      if (url.pathname === "/course-tasks" || url.pathname.startsWith("/course-tasks/")) {
+        const q = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_tasks (sid TEXT, ckey TEXT, card TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, ckey))").run();
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS task_catalog (id INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT, cat TEXT, text TEXT, by_email TEXT, at INTEGER, hidden INTEGER DEFAULT 0)").run();
+        const now = Math.floor(Date.now() / 1e3), sid = String(url.searchParams.get("sid") || q.sid || "").slice(0, 60), ckey = String(url.searchParams.get("ckey") || q.ckey || "").slice(0, 80);
+        const SOK = /^([0-9a-f-]{8,40}|L\d{1,9})$/i.test(sid), J = /* @__PURE__ */ __name((x) => {
+          try {
+            return JSON.parse(x || "{}");
+          } catch (e) {
+            return {};
+          }
+        }, "J");
+        for (const c of ["pair INTEGER", "sid TEXT", "uses INTEGER DEFAULT 0"]) {
+          try {
+            await env.DB.prepare("ALTER TABLE task_catalog ADD COLUMN " + c).run();
+          } catch (e) {
+          }
+        }
+        const catalog = /* @__PURE__ */ __name(async () => (await env.DB.prepare("SELECT id, level, cat, text, by_email, pair, uses, at FROM task_catalog WHERE hidden = 0 ORDER BY id").all()).results || [], "catalog");
+        const tnorm = /* @__PURE__ */ __name((t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim(), "tnorm");
+        const learn = /* @__PURE__ */ __name(async (level, cat, text, pair, fromSid) => {
+          const t = String(text || "").trim().slice(0, 200);
+          if (!t) return null;
+          const lv = String(level || "").slice(0, 20), n = tnorm(t);
+          const all = (await env.DB.prepare("SELECT id, text, hidden FROM task_catalog WHERE level = ?").bind(lv).all()).results || [], same = all.find((r) => tnorm(r.text) === n);
+          if (same) {
+            if (same.hidden) await env.DB.prepare("UPDATE task_catalog SET hidden = 0 WHERE id = ?").bind(same.id).run();
+            if (pair) await env.DB.prepare("UPDATE task_catalog SET pair = 1 WHERE id = ?").bind(same.id).run();
+            return same.id;
+          }
+          const r0 = await env.DB.prepare("INSERT INTO task_catalog (level, cat, text, by_email, at, pair, sid, uses) VALUES (?, ?, ?, ?, ?, ?, ?, 0)").bind(lv, String(cat || "Inne").slice(0, 60), t, who.email, now, pair ? 1 : 0, fromSid || null).run();
+          return r0.meta && r0.meta.last_row_id;
+        }, "learn");
+        if (url.pathname === "/course-tasks" && request.method === "GET") {
+          if (!SOK || !ckey) return json({ error: "Brak kursanta albo kursu" }, 400);
+          const r = await env.DB.prepare("SELECT card, by_email, at FROM course_tasks WHERE sid = ? AND ckey = ?").bind(sid, ckey).first();
+          return json({ ok: true, card: r ? J(r.card) : null, by: r && r.by_email, at: r && r.at, catalog: await catalog() });
+        }
+        if (url.pathname === "/course-tasks/list" && request.method === "GET") {
+          if (!SOK) return json({ error: "Brak kursanta" }, 400);
+          const R = (await env.DB.prepare("SELECT ckey, card, by_email, at FROM course_tasks WHERE sid = ?").bind(sid).all()).results || [];
+          return json({ ok: true, cards: R.map((r) => {
+            const c = J(r.card), D = c.days || {};
+            let n = 0;
+            Object.keys(D).forEach((d) => {
+              n += Object.keys((D[d] || {}).done || {}).length;
+            });
+            const ids = {}, cu = [], first = (c.dates || []).filter(Boolean)[0] || null;
+            Object.keys(D).forEach((d) => {
+              const X = D[d] || {};
+              Object.keys(X.done || {}).forEach((id) => {
+                if (!(X.done[id] || {}).plan) ids[id] = (c.dates || [])[Number(d) - 1] || first || "";
+              });
+              (X.custom || []).forEach((x) => {
+                if (x && x.id) cu.push({ id: x.id, t: x.t });
+              });
+            });
+            return { ckey: r.ckey, level: c.level || "", done: n, by: r.by_email, at: r.at, ids, custom: cu, before: c.before || {}, first };
+          }) });
+        }
+        if (url.pathname === "/course-tasks/save" && request.method === "POST") {
+          if (!SOK || !ckey) return json({ error: "Brak kursanta albo kursu" }, 400);
+          const C = q.card && typeof q.card === "object" ? q.card : {}, oldR = await env.DB.prepare("SELECT card FROM course_tasks WHERE sid = ? AND ckey = ?").bind(sid, ckey).first(), OLD = oldR ? J(oldR.card) : {};
+          C.tr = [...new Set([...Array.isArray(OLD.tr) ? OLD.tr : [], ...Array.isArray(C.tr) ? C.tr : [], who.email].filter((e) => /@/.test(String(e || ""))).map((e) => String(e).toLowerCase()))].slice(0, 6);
+          let learned = 0;
+          for (const d of Object.keys(C.days || {})) for (const x of (C.days[d] || {}).custom || []) {
+            if (x && x.t && !x.k) {
+              const kid = await learn(C.level, x.c, x.t, x.pair, sid);
+              if (kid) {
+                x.k = kid;
+                learned++;
+              }
+            }
+          }
+          const card = JSON.stringify(C);
+          if (card.length > 2e5) return json({ error: "Karta jest za du\u017Ca" }, 400);
+          await env.DB.prepare("INSERT INTO course_tasks (sid, ckey, card, by_email, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sid, ckey) DO UPDATE SET card = excluded.card, by_email = excluded.by_email, at = excluded.at").bind(sid, ckey, card, who.email, now).run();
+          let gcal = null;
+          try {
+            gcal = await tkGcalSync(env, sid, ckey, C, String(q.name || "").slice(0, 120), q.texts || {});
+          } catch (e) {
+            gcal = { status: "error", error: String(e.message || e) };
+          }
+          const pairsOf = /* @__PURE__ */ __name((cd) => {
+            const o = {};
+            for (const d of Object.keys(cd.days || {})) {
+              const D0 = (cd.days[d] || {}).done || {};
+              for (const id of Object.keys(D0)) {
+                const p = D0[id] && D0[id].pair;
+                if (p && p.uid && p.ckey && !p.mirror) o[d + "|" + id + "|" + p.uid + "|" + p.ckey] = { d, id, p, x: D0[id] };
+              }
+            }
+            return o;
+          }, "pairsOf");
+          const PN = pairsOf(C), PO = pairsOf(OLD), pairRes = [];
+          const textOf = /* @__PURE__ */ __name((id, d) => {
+            const cu = (((C.days || {})[d] || {}).custom || []).concat(((OLD.days || {})[d] || {}).custom || []).find((x) => x.id === id);
+            return cu || null;
+          }, "textOf");
+          const touch = /* @__PURE__ */ __name(async (k, add) => {
+            const o = add ? PN[k] : PO[k];
+            const r = await env.DB.prepare("SELECT card FROM course_tasks WHERE sid = ? AND ckey = ?").bind(o.p.uid, o.p.ckey).first();
+            const P = r ? J(r.card) : { level: C.level || "", days: {}, dates: [] };
+            const dt = (C.dates || [])[Number(o.d) - 1];
+            let pd = dt && Array.isArray(P.dates) ? P.dates.indexOf(dt) + 1 : 0;
+            if (!pd) pd = Number(o.p.day) || Number(o.d);
+            P.days = P.days || {};
+            const PD = P.days[pd] = P.days[pd] || { done: {}, custom: [], note: "" };
+            PD.done = PD.done || {};
+            if (add) {
+              const cu = textOf(o.id, o.d);
+              if (cu && !(PD.custom || []).some((x) => x.id === o.id)) (PD.custom = PD.custom || []).push(Object.assign({}, cu));
+              PD.done[o.id] = Object.assign({}, PD.done[o.id] || {}, { note: (PD.done[o.id] || {}).note || "", at: o.x.at || 0, plan: !!o.x.plan, pair: { uid: sid, ckey, name: String(q.name || "").slice(0, 120), mirror: 1 } });
+            } else {
+              const ex = PD.done[o.id];
+              if (ex && ex.pair && ex.pair.mirror && ex.pair.uid === sid) delete PD.done[o.id];
+            }
+            if (!P.dates || !P.dates.length) {
+              if (dt && !r) {
+                P.dates = [];
+                P.dates[pd - 1] = dt;
+              }
+            }
+            await env.DB.prepare("INSERT INTO course_tasks (sid, ckey, card, by_email, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sid, ckey) DO UPDATE SET card = excluded.card, by_email = excluded.by_email, at = excluded.at").bind(o.p.uid, o.p.ckey, JSON.stringify(P), who.email, now).run();
+            pairRes.push({ uid: o.p.uid, add });
+          }, "touch");
+          for (const k of Object.keys(PN)) {
+            const a = PN[k], b = PO[k];
+            if (!b || !!a.x.plan !== !!b.x.plan) {
+              try {
+                await touch(k, true);
+              } catch (e) {
+              }
+            }
+          }
+          for (const k of Object.keys(PO)) if (!PN[k]) {
+            try {
+              await touch(k, false);
+            } catch (e) {
+            }
+          }
+          try {
+            const was = /* @__PURE__ */ new Set(), is = /* @__PURE__ */ new Set();
+            for (const [S0, cd] of [[was, OLD], [is, C]]) for (const d of Object.keys(cd.days || {})) for (const id of Object.keys((cd.days[d] || {}).done || {})) if (/^k\d+$/.test(id)) S0.add(id.slice(1));
+            for (const k of is) if (!was.has(k)) await env.DB.prepare("UPDATE task_catalog SET uses = COALESCE(uses, 0) + 1 WHERE id = ?").bind(Number(k)).run();
+          } catch (e) {
+          }
+          return json({ ok: true, at: now, gcal, learned, pairs: pairRes, card: learned ? C : void 0, catalog: learned ? await catalog() : void 0 });
+        }
+        if (url.pathname === "/course-tasks/catalog-add" && request.method === "POST") {
+          const t = String(q.text || "").trim().slice(0, 200);
+          if (!t) return json({ error: "Wpisz tre\u015B\u0107 zadania" }, 400);
+          const id = await learn(q.level, q.cat, t, !!q.pair, SOK ? sid : null);
+          return json({ ok: true, id, catalog: await catalog() });
+        }
+        if (url.pathname === "/course-tasks/catalog-pair" && request.method === "POST") {
+          await env.DB.prepare("UPDATE task_catalog SET pair = ? WHERE id = ?").bind(q.pair ? 1 : 0, Number(q.id) || 0).run();
+          return json({ ok: true, catalog: await catalog() });
+        }
+        if (url.pathname === "/course-tasks/catalog-del" && request.method === "POST") {
+          const row = await env.DB.prepare("SELECT by_email FROM task_catalog WHERE id = ?").bind(Number(q.id) || 0).first();
+          if (!row) return json({ error: "Nie ma takiego zadania" }, 404);
+          if (!who.admin && row.by_email !== who.email) return json({ error: "Usun\u0105\u0107 mo\u017Ce autor albo administrator" }, 403);
+          await env.DB.prepare("UPDATE task_catalog SET hidden = 1 WHERE id = ?").bind(Number(q.id) || 0).run();
+          return json({ ok: true, catalog: await catalog() });
+        }
+        return json({ error: "Nieznana operacja" }, 404);
       }
       if (url.pathname === "/school-docs" || url.pathname.startsWith("/school-docs/")) {
         const q = request.method === "POST" ? await request.json().catch(() => ({})) : {};
@@ -7524,6 +7955,7 @@ var worker_default = {
             return [];
           }
         }, "q");
+        const pcVok = await vaultOk(env, url.searchParams.get("vault"));
         for (const r of await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ?", t0, t1))
           add(dOf(r.start_at), "consult", { id: r.id, name: r.name, email: String(r.email || "").toLowerCase(), txt: "konsultacja " + new Date(r.start_at * 1e3 + 36e5).toISOString().slice(11, 16) + (r.mode ? " \xB7 " + r.mode : "") + (r.status && r.status !== "ok" ? " \xB7 " + r.status : "") });
         const R = await q("SELECT id, to_email, student_name, start_date, created_at, sent_at, deposit_at, deposit, paid_at, paid_total, price, currency, status, status_at, sys, kind, days FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND (created_at BETWEEN ? AND ? OR sent_at BETWEEN ? AND ? OR deposit_at BETWEEN ? AND ? OR paid_at BETWEEN ? AND ? OR status_at BETWEEN ? AND ? OR start_date BETWEEN ? AND ?)", t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, from, to);
@@ -7531,13 +7963,13 @@ var worker_default = {
           const b = { id: r.id, name: r.student_name, email: String(r.to_email || "").toLowerCase(), cur: r.currency || "PLN", sys: r.sys || "", days: r.days || null, kind: r.kind || "", rstart: r.start_date ? String(r.start_date).slice(0, 10) : "" };
           if (r.created_at) add(dOf(r.created_at), "res_new", Object.assign({ txt: "rezerwacja kursu " + (r.start_date || "") }, b));
           if (r.sent_at) add(dOf(r.sent_at), "res_sent", Object.assign({ txt: "wys\u0142ana rezerwacja" }, b));
-          if (r.deposit_at) add(dOf(r.deposit_at), "deposit", Object.assign({ txt: "zadatek", amt: r.deposit }, b));
-          if (r.paid_at) add(dOf(r.paid_at), "paid", Object.assign({ txt: "zap\u0142ata za kurs", amt: r.paid_total || r.price }, b));
+          if (r.deposit_at) add(dOf(r.deposit_at), "deposit", Object.assign({ txt: "zadatek", amt: pcVok ? r.deposit : null }, b));
+          if (r.paid_at) add(dOf(r.paid_at), "paid", Object.assign({ txt: "zap\u0142ata za kurs", amt: pcVok ? r.paid_total || r.price : null }, b));
           if (r.start_date) add(String(r.start_date).slice(0, 10), "res_start", Object.assign({ txt: "start z rezerwacji" + (r.days ? " \xB7 " + r.days + " dni" : "") + (r.status ? " \xB7 " + r.status : "") }, b));
           if (r.status_at && /rezyg|odwo|cancel/i.test(r.status || "")) add(dOf(r.status_at), "res_cancel", Object.assign({ txt: "rezygnacja / odwo\u0142anie" }, b));
         }
         for (const r of await q("SELECT to_email, kind, variant_name, price, created_at FROM offer_meta WHERE created_at BETWEEN ? AND ?", t0, t1))
-          add(dOf(r.created_at), r.kind === "contract" ? "contract_sent" : "offer", { email: String(r.to_email || "").toLowerCase(), txt: (r.kind === "contract" ? "wys\u0142ana umowa" : "wys\u0142ana oferta") + (r.variant_name ? " \xB7 " + r.variant_name : ""), amt: r.price });
+          add(dOf(r.created_at), r.kind === "contract" ? "contract_sent" : "offer", { email: String(r.to_email || "").toLowerCase(), txt: (r.kind === "contract" ? "wys\u0142ana umowa" : "wys\u0142ana oferta") + (r.variant_name ? " \xB7 " + r.variant_name : ""), amt: pcVok ? r.price : null });
         for (const r of await q("SELECT id, to_email, name, created_at, mail_at, picked_at, status FROM indiv_offers WHERE created_at BETWEEN ? AND ? OR picked_at BETWEEN ? AND ?", t0, t1, t0, t1)) {
           const b = { id: r.id, name: r.name, email: String(r.to_email || "").toLowerCase() };
           if (r.mail_at || r.created_at) add(dOf(r.mail_at || r.created_at), "offer", Object.assign({ txt: "oferta indywidualna" }, b));
@@ -7834,6 +8266,7 @@ var worker_default = {
           const cur2 = await env.DB.prepare("SELECT * FROM " + T + " WHERE id = ?").bind(id).first();
           if (!cur2) return json({ error: "Nie ma takiego kursu w starej bazie" }, 404);
           const set2 = {};
+          if (b.price !== void 0 && !await vaultOk(env, url.searchParams.get("vault"))) return json({ error: "Zmiana ceny wymaga otwartego sejfu" }, 423);
           if (b.price !== void 0) {
             const pS = String(b.price == null ? "" : b.price).replace(/[\s\u00a0]/g, "").replace(/zł|pln/ig, "").replace(",", ".");
             if (pS !== "" && !isFinite(Number(pS))) return json({ error: "Cena nie jest liczb\u0105" }, 400);
@@ -7937,6 +8370,10 @@ var worker_default = {
           delete b.price;
           delete b.currency;
         }
+        if (cur && cur.price != null && !await vaultOk(env, url.searchParams.get("vault"))) {
+          delete b.price;
+          delete b.currency;
+        }
         let oldG = [];
         try {
           oldG = JSON.parse(cur && cur.gcal_ids || "[]");
@@ -8026,6 +8463,10 @@ var worker_default = {
         let d = b.days === "" || b.days == null ? null : Math.round(Number(b.days));
         if (Array.isArray(b.dates) && b.dates.length) d = new Set(b.dates.filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x)))).size;
         const sy = String(b.sys || "").trim().toUpperCase().slice(0, 20);
+        if (b.price !== void 0 && b.price !== null && b.price !== "" && !await vaultOk(env, url.searchParams.get("vault"))) {
+          const ex = await env.DB.prepare("SELECT price FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).first();
+          if (!ex || Number(ex.price) !== Math.round(Number(b.price))) return json({ error: "Zmiana ceny wymaga otwartego sejfu" }, 423);
+        }
         const pr = b.price === "" || b.price == null || !isFinite(Number(b.price)) ? null : Math.round(Number(b.price)), isD = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "isD");
         const dl = Array.isArray(b.dates) ? [...new Set(b.dates.map(isD).filter(Boolean))].sort().slice(0, 15) : [];
         let cs = isD(b.cstart), ce = isD(b.cend);
@@ -11914,8 +12355,16 @@ async function handleDocumentsList(request, env, url) {
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
   if (who.forbidden) return json({ error: "Dokumenty wystawia trener" }, 403);
   await ensureDocTables(env);
-  const sid = url.searchParams.get("ns_student_id");
-  const rows = sid ? (await env.DB.prepare("SELECT * FROM issued_documents WHERE ns_student_id = ? ORDER BY created_at DESC LIMIT 200").bind(String(sid)).all()).results || [] : (await env.DB.prepare("SELECT id, ns_student_id, student_name, doc_type, issuer, number, title, created_by, created_at FROM issued_documents ORDER BY created_at DESC LIMIT 300").all()).results || [];
+  const sid = url.searchParams.get("ns_student_id"), em = String(url.searchParams.get("email") || "").trim().toLowerCase();
+  let resIds = [];
+  if (sid && em && em.includes("@")) {
+    try {
+      resIds = ((await env.DB.prepare("SELECT id FROM course_reminders WHERE lower(to_email) = ?").bind(em).all()).results || []).map((r) => "res:" + r.id);
+    } catch (e) {
+    }
+  }
+  const ids = sid ? [String(sid), ...resIds.filter((x) => x !== String(sid))].slice(0, 40) : [];
+  const rows = sid ? (await env.DB.prepare("SELECT * FROM issued_documents WHERE ns_student_id IN (" + ids.map(() => "?").join(",") + ") ORDER BY created_at DESC LIMIT 200").bind(...ids).all()).results || [] : (await env.DB.prepare("SELECT id, ns_student_id, student_name, doc_type, issuer, number, title, created_by, created_at FROM issued_documents ORDER BY created_at DESC LIMIT 300").all()).results || [];
   return json({ ok: true, is_admin: who.admin, documents: rows, issuers: await docIssuers(env) });
 }
 __name(handleDocumentsList, "handleDocumentsList");
@@ -11974,6 +12423,38 @@ async function handleDocumentsAction(request, env, action) {
     }
     await env.DB.prepare("UPDATE issued_documents SET payload = ?, title = ?, number = ? WHERE id = ?").bind(JSON.stringify(payload), String(body.title || row.title || "").slice(0, 300), number, row.id).run();
     return json({ ok: true, id: row.id, number, payload });
+  }
+  if (action === "send") {
+    const row = await env.DB.prepare("SELECT * FROM issued_documents WHERE id = ?").bind(Number(body.id) || 0).first();
+    if (!row) return json({ error: "Nie ma takiego dokumentu \u2014 zapisz go najpierw" }, 404);
+    const emL = /* @__PURE__ */ __name((x) => String(x || "").split(/[\s,;]+/).map((e) => e.trim()).filter(Boolean), "emL"), TO = emL(body.to), CC = emL(body.cc), okE = /* @__PURE__ */ __name((e) => /^[^\s@,;<>]+@[^\s@,;<>]+\.[a-z]{2,}$/i.test(e), "okE");
+    if (!TO.length || ![...TO, ...CC].every(okE)) return json({ error: "Sprawd\u017A adres e-mail odbiorcy" }, 400);
+    const subject = String(body.subject || "").trim().slice(0, 300), text = String(body.text || "").slice(0, 2e4);
+    const pdf = typeof body.pdf === "string" && /^[A-Za-z0-9+/=\s]+$/.test(body.pdf) && body.pdf.length < 12e6 ? body.pdf.replace(/\s+/g, "") : null;
+    if (!subject || !pdf) return json({ error: "Brak tematu albo pliku PDF" }, 400);
+    if (body.cc_me && who.email && !CC.includes(who.email)) CC.push(who.email);
+    const esc = /* @__PURE__ */ __name((t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "esc");
+    const html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#222">' + esc(text).replace(/\r?\n/g, "<br>") + "</div>";
+    await ensureGoogleTables(env);
+    const account = await appSettingGet(env, "google_account") || "";
+    const fn = String(body.filename || "dokument.pdf").replace(/[^\p{L}\p{N}._ -]+/gu, "-").slice(0, 120);
+    const r = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: TO.join(", "), cc: CC.length ? CC.join(", ") : null, replyTo: who.email, subject, html, pdf, filename: /\.pdf$/i.test(fn) ? fn : fn + ".pdf" }));
+    if (!r.ok) return json({ error: r.error || "Nie wys\u0142ano maila (sprawd\u017A po\u0142\u0105czenie konta Google w panelu)" }, 502);
+    let pl = {};
+    try {
+      pl = JSON.parse(row.payload || "{}");
+    } catch (e) {
+    }
+    const sent = Array.isArray(pl.sent) ? pl.sent : [];
+    sent.push({ t: now, to: TO.join(", "), cc: CC.join(", "), subject, by: who.email });
+    pl.sent = sent.slice(-20);
+    await env.DB.prepare("UPDATE issued_documents SET payload = ? WHERE id = ?").bind(JSON.stringify(pl), row.id).run();
+    try {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
+      await env.DB.prepare("INSERT INTO email_log (ns_student_id, to_email, subject, sent_by, gmail_id, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(String(row.ns_student_id || ""), TO.join(", "), subject, who.email, r.id || "", now).run();
+    } catch (e) {
+    }
+    return json({ ok: true, sent: pl.sent });
   }
   if (action === "delete") {
     const row = await env.DB.prepare("SELECT created_by, doc_type FROM issued_documents WHERE id = ?").bind(body.id).first();
@@ -12044,6 +12525,25 @@ async function vaultToken(cfg, email) {
   return p + "." + await vaultHmac(cfg, p);
 }
 __name(vaultToken, "vaultToken");
+var MONEY_COL = /(^|_|\b)(price|prices|amount|amt|paid_total|paid_amount|paid_rest|deposit|total|commission|comm|salary|fee|cena|ceny|kwota|kwoty|wp[łl]a[ct][^\s_]*|zadatek|zaliczka|dop[łl]at[^\s_]*|prowizj[^\s_]*|przych[^\s_]*|cennik|waluta|currency)(_|\b|$)/i;
+function ciNoMoney(c) {
+  if (!c || c.price == null && c.m_price == null) return c;
+  const o = Object.assign({}, c);
+  o.price_locked = 1;
+  delete o.price;
+  delete o.m_price;
+  delete o.price_src;
+  delete o.mprice;
+  return o;
+}
+__name(ciNoMoney, "ciNoMoney");
+function moneyStripRows(rows) {
+  if (!Array.isArray(rows) || !rows.length || !Array.isArray(rows[0])) return rows;
+  const keep = rows[0].map((h) => !MONEY_COL.test(String(h || "")));
+  if (keep.every(Boolean)) return rows;
+  return rows.map((r) => Array.isArray(r) ? r.filter((_, i) => keep[i]) : r);
+}
+__name(moneyStripRows, "moneyStripRows");
 async function vaultOk(env, tok) {
   const cfg = await vaultCfg(env);
   if (!cfg || !cfg.hash) return true;
@@ -24214,6 +24714,57 @@ async function gcalAllDayFix(env) {
   }
 }
 __name(gcalAllDayFix, "gcalAllDayFix");
+async function tkGcalSync(env, sid, ckey, card, name, texts) {
+  const auth = await gcalAuth(env);
+  if (!auth) return { status: "not_configured" };
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_tasks_gcal (sid TEXT, ckey TEXT, day TEXT, event_id TEXT, hash TEXT, PRIMARY KEY (sid, ckey, day))").run();
+  const ex = {};
+  for (const r of (await env.DB.prepare("SELECT day, event_id, hash FROM course_tasks_gcal WHERE sid = ? AND ckey = ?").bind(sid, ckey).all()).results || []) ex[r.day] = r;
+  const D = card.days || {}, dates = Array.isArray(card.dates) ? card.dates : [], cal = encodeURIComponent(gcalCalendarId(env, auth.mode)), H = { "Authorization": "Bearer " + auth.token, "Content-Type": "application/json" }, out = { status: "ok", n: 0 };
+  const days = /* @__PURE__ */ new Set([...Object.keys(D), ...Object.keys(ex)]);
+  for (const d of days) {
+    const x = D[d] || {}, ids = Object.keys(x.done || {}), dt = /^\d{4}-\d{2}-\d{2}$/.test(String(dates[Number(d) - 1] || "")) ? dates[Number(d) - 1] : null, has = dt && (ids.length || String(x.note || "").trim());
+    const lines = ids.map((id) => ((x.done[id] || {}).plan ? "\u25CB " : "\u2713 ") + String(texts[id] || id) + ((x.done[id] || {}).note ? " \u2014 " + x.done[id].note : ""));
+    const body = {
+      summary: "\u{1F4CB} Zadania: " + (name || "kursant") + " \u2014 " + String(card.level || "") + ", dzie\u0144 " + d + " (" + ids.length + ")",
+      description: [lines.join("\n"), String(x.note || "").trim() ? "\nNotatki z dnia:\n" + String(x.note).trim() : "", "\nKarta zada\u0144 z panelu trenera"].filter(Boolean).join("\n"),
+      start: dt ? { date: dt } : void 0,
+      end: dt ? { date: ofAddDays(dt, 1) } : void 0,
+      transparency: "transparent",
+      reminders: { useDefault: false, overrides: [] }
+    };
+    const TR = auth.mode === "oauth" ? (Array.isArray(card.tr) ? card.tr : []).filter((e2) => /@/.test(e2)) : [];
+    if (TR.length) {
+      body.attendees = TR.map((e2) => ({ email: e2 }));
+      body.guestsCanModify = false;
+    }
+    const lines2 = ids.filter((id) => (x.done[id] || {}).pair && (x.done[id] || {}).pair.name).map((id) => "\u{1F465} " + String(texts[id] || id) + " \u2014 w parze z: " + x.done[id].pair.name);
+    if (lines2.length) body.description += "\n\n" + lines2.join("\n");
+    const hash = JSON.stringify([body.summary, body.description, dt, TR]), e = ex[d];
+    if (!has) {
+      if (e) {
+        await fetch(`https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(e.event_id)}`, { method: "DELETE", headers: H }).catch(() => {
+        });
+        await env.DB.prepare("DELETE FROM course_tasks_gcal WHERE sid = ? AND ckey = ? AND day = ?").bind(sid, ckey, d).run();
+      }
+      continue;
+    }
+    if (e && e.hash === hash) continue;
+    const SU = "?sendUpdates=none";
+    let r = e ? await fetch(`https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(e.event_id)}${SU}`, { method: "PATCH", headers: H, body: JSON.stringify(body) }) : null;
+    if (!r || r.status === 404 || r.status === 410) r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${cal}/events${SU}`, { method: "POST", headers: H, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j || !j.id) {
+      out.status = "error";
+      out.error = j && j.error && j.error.message || "HTTP " + r.status;
+      continue;
+    }
+    await env.DB.prepare("INSERT INTO course_tasks_gcal (sid, ckey, day, event_id, hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sid, ckey, day) DO UPDATE SET event_id = excluded.event_id, hash = excluded.hash").bind(sid, ckey, d, j.id, hash).run();
+    out.n++;
+  }
+  return out;
+}
+__name(tkGcalSync, "tkGcalSync");
 async function gcalDelete(env, eventId) {
   if (!eventId) return;
   const auth = await gcalAuth(env);
@@ -25052,9 +25603,37 @@ async function handleScheduleCacheList(request, env, url) {
   const nsServer = url.searchParams.get("ns_server");
   const valid = await validateNsToken(nsToken, nsEmail, nsServer);
   if (!valid) return json({ error: "Nieprawid\u0142owy token" }, 401);
-  const { results } = await env.DB.prepare(
+  let { results } = await env.DB.prepare(
     "SELECT student_id, student_name, pct, period_from, period_to, computed_at FROM schedule_pct_cache"
   ).all();
+  let mine = null;
+  try {
+    const who = await contactAuth(env, nsToken, nsEmail, nsServer);
+    if (who && !who.admin) {
+      const me = await nsUserByEmail(env, who.email);
+      mine = [];
+      if (me && me.id) {
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          mine = (await pg.query(`SELECT s.id::text AS id FROM users s JOIN students_groups_users sgu ON sgu.students_group_id = s.students_group_id WHERE sgu.user_id = $1`, [me.id])).rows.map((r) => r.id);
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+        try {
+          await tsTable(env);
+          ((await env.DB.prepare("SELECT student_id FROM trainer_students WHERE trainer_id = ?").bind(String(me.id)).all()).results || []).forEach((r) => mine.push(String(r.student_id)));
+        } catch (e) {
+        }
+      }
+      const M = new Set(mine);
+      results = (results || []).filter((e) => M.has(String(e.student_id)));
+    }
+  } catch (e) {
+  }
   try {
     const ids = (results || []).map((e) => String(e.student_id));
     if (ids.length) {
@@ -25090,7 +25669,7 @@ async function handleScheduleCacheList(request, env, url) {
     }
   } catch (e) {
   }
-  return json({ ok: true, entries: results });
+  return json({ ok: true, entries: results, scope: mine ? "mine" : "all", mine: mine || void 0 });
 }
 __name(handleScheduleCacheList, "handleScheduleCacheList");
 __name2(handleScheduleCacheList, "handleScheduleCacheList");
