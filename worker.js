@@ -7030,6 +7030,48 @@ var worker_default = {
           const r = await env.DB.prepare("SELECT card, by_email, at FROM course_tasks WHERE sid = ? AND ckey = ?").bind(sid, ckey).first();
           return json({ ok: true, card: r ? J(r.card) : null, by: r && r.by_email, at: r && r.at, catalog: await catalog() });
         }
+        if (url.pathname === "/course-tasks/search" && request.method === "GET") {
+          const fold = /* @__PURE__ */ __name((t) => String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").trim(), "fold"), qq = fold(url.searchParams.get("q"));
+          if (qq.length < 2) return json({ ok: true, items: [] });
+          const LV = { basic: ["UTR"], podstawowy: ["UTR"], utr: ["UTR"], refresh: ["UTR"], u1: ["U1"], u1k: ["U1K"], fix: ["FIX"], full: ["FULL1", "FULL2", "FULL3"], full1: ["FULL1"], full2: ["FULL2"], full3: ["FULL3"] }, lvQ = LV[qq.replace(/\s+/g, "")] || null;
+          const rows = (await env.DB.prepare("SELECT sid, ckey, card, at FROM course_tasks ORDER BY at DESC LIMIT 1000").all()).results || [];
+          const C = rows.map((r) => ({ r, c: J(r.card) })), need = [...new Set(C.filter((x) => !x.c.name && /^[0-9a-f-]{8,40}$/i.test(x.r.sid)).map((x) => x.r.sid))], NM = {};
+          if (need.length) {
+            try {
+              const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+              await pg.connect();
+              try {
+                (await pg.query("SELECT id::text AS id, first_name, last_name FROM users WHERE id::text = ANY($1)", [need])).rows.forEach((u) => {
+                  NM[u.id] = ((u.first_name || "") + " " + (u.last_name || "")).trim();
+                });
+              } finally {
+                try {
+                  await pg.end();
+                } catch (e) {
+                }
+              }
+            } catch (e) {
+            }
+          }
+          const out = [];
+          for (const x of C) {
+            const c = x.c, nm = c.name || NM[x.r.sid] || "", lv = String(c.level || "").toUpperCase();
+            if (lvQ ? !lvQ.includes(lv) : !(fold(nm).includes(qq) || fold(lv) === qq)) continue;
+            let done = 0, plan = 0;
+            Object.keys(c.days || {}).forEach((d) => {
+              const D0 = (c.days[d] || {}).done || {};
+              Object.keys(D0).forEach((id) => {
+                if ((D0[id] || {}).plan) plan++;
+                else done++;
+              });
+            });
+            const ds = (c.dates || []).filter(Boolean);
+            out.push({ sid: x.r.sid, ckey: x.r.ckey, name: nm || "kursant", level: lv, first: ds[0] || null, last: ds[ds.length - 1] || null, done, plan, at: x.r.at });
+            if (out.length >= 30) break;
+          }
+          out.sort((a, b) => String(b.first || "").localeCompare(String(a.first || "")) || b.at - a.at);
+          return json({ ok: true, items: out, level: lvQ });
+        }
         if (url.pathname === "/course-tasks/list" && request.method === "GET") {
           if (!SOK) return json({ error: "Brak kursanta" }, 400);
           const R = (await env.DB.prepare("SELECT ckey, card, by_email, at FROM course_tasks WHERE sid = ?").bind(sid).all()).results || [];
@@ -7054,7 +7096,9 @@ var worker_default = {
         }
         if (url.pathname === "/course-tasks/save" && request.method === "POST") {
           if (!SOK || !ckey) return json({ error: "Brak kursanta albo kursu" }, 400);
-          const C = q.card && typeof q.card === "object" ? q.card : {}, oldR = await env.DB.prepare("SELECT card FROM course_tasks WHERE sid = ? AND ckey = ?").bind(sid, ckey).first(), OLD = oldR ? J(oldR.card) : {};
+          const C = q.card && typeof q.card === "object" ? q.card : {};
+          if (q.name) C.name = String(q.name).slice(0, 120);
+          const oldR = await env.DB.prepare("SELECT card FROM course_tasks WHERE sid = ? AND ckey = ?").bind(sid, ckey).first(), OLD = oldR ? J(oldR.card) : {};
           C.tr = [...new Set([...Array.isArray(OLD.tr) ? OLD.tr : [], ...Array.isArray(C.tr) ? C.tr : [], who.email].filter((e) => /@/.test(String(e || ""))).map((e) => String(e).toLowerCase()))].slice(0, 6);
           let learned = 0;
           for (const d of Object.keys(C.days || {})) for (const x of (C.days[d] || {}).custom || []) {
@@ -7456,8 +7500,19 @@ var worker_default = {
               const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
               await pg.connect();
               try {
-                const u = (await pg.query(`SELECT u.country, to_jsonb(u) ->> 'city' AS city FROM users u WHERE u.id = $1`, [k.slice(3)])).rows[0];
-                if (u) cur = { country: u.country ? csCountry(u.country) : "", city: u.city || "" };
+                const u = (await pg.query(`SELECT u.country, LOWER(u.email) AS email, to_jsonb(u) ->> 'city' AS city, COALESCE(to_jsonb(u) ->> 'address', to_jsonb(u) ->> 'street', '') AS adr, to_jsonb(u) ->> 'zip_code' AS zip FROM users u WHERE u.id = $1`, [k.slice(3)])).rows[0];
+                if (u) {
+                  cur = { country: u.country ? csCountry(u.country) : "", city: u.city || "", street: u.adr || "", zip: u.zip || "" };
+                  if (!cur.street) {
+                    const r = await env.DB.prepare("SELECT street, zip, city, address FROM legacy_leads WHERE ns_uid = ? OR (email != '' AND LOWER(email) = ?) ORDER BY (street IS NOT NULL AND street != '') DESC LIMIT 1").bind(k.slice(3), u.email || "~").first();
+                    if (r) {
+                      const ax = plAddrSplit(r.address || "");
+                      cur.street = r.street || ax.street || "";
+                      cur.zip = r.zip || ax.zip || cur.zip;
+                      if (!cur.city) cur.city = r.city || ax.city || "";
+                    }
+                  }
+                }
               } finally {
                 try {
                   await pg.end();
@@ -7465,8 +7520,11 @@ var worker_default = {
                 }
               }
             } else if (k.startsWith("leg:")) {
-              const r = await env.DB.prepare("SELECT city FROM legacy_leads WHERE id = ?").bind(Number(k.slice(4)) || 0).first();
-              if (r) cur = { country: "", city: r.city || "" };
+              const r = await env.DB.prepare("SELECT city, street, zip, address FROM legacy_leads WHERE id = ?").bind(Number(k.slice(4)) || 0).first();
+              if (r) {
+                const ax = plAddrSplit(r.address || "");
+                cur = { country: "", city: r.city || ax.city || "", street: r.street || ax.street || "", zip: r.zip || ax.zip || "" };
+              }
             }
           } catch (e) {
           }
@@ -7504,6 +7562,57 @@ var worker_default = {
         }
         if (st.length) await env.DB.batch(st);
         return json({ ok: true, saved: st.length });
+      }
+      if (url.pathname === "/admin/geo-run" && request.method === "POST") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        await geoCacheLoad(env);
+        const b = await request.json().catch(() => ({})), at = Math.floor(Date.now() / 1e3), out = [], sleep = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "sleep");
+        const nom = /* @__PURE__ */ __name(async (params) => {
+          const r = await fetch("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&accept-language=pl&" + params, { headers: { "User-Agent": "newspeech-backend/1.0 (panel-trenera; kontakt@nowamowa.com)", "Accept-Language": "pl" } });
+          if (r.status === 429 || r.status === 403) throw new Error("limit");
+          const j = await r.json().catch(() => []);
+          return j && j[0] ? [Number(j[0].lat), Number(j[0].lon), String((j[0].address || {}).country_code || "").toLowerCase()] : null;
+        }, "nom");
+        const L = (Array.isArray(b.items) ? b.items : []).slice(0, 20);
+        let limited = false;
+        for (let i = 0; i < L.length; i++) {
+          const x = L[i], k = String(x.k || "").slice(0, 160), q = String(x.q || "").slice(0, 200), cc = String(x.cc || "").toLowerCase().replace(/[^a-z,]/g, "").slice(0, 20);
+          if (!k || !q) continue;
+          let g = null;
+          try {
+            const C = cc ? "&countrycodes=" + cc : "";
+            if (x.adr) {
+              const m = q.match(/^(.*?\d+[a-zA-Z]?)\s*,\s*(.+)$/);
+              if (m) {
+                g = await nom("street=" + encodeURIComponent(m[1]) + "&city=" + encodeURIComponent(m[2]) + C);
+              }
+              if (!g) {
+                await sleep(1100);
+                g = await nom("q=" + encodeURIComponent(q) + C);
+              }
+              if (!g && m) {
+                await sleep(1100);
+                const st = m[1].replace(/\s*\d+[a-zA-Z]?$/, "");
+                if (st.length > 2) g = await nom("street=" + encodeURIComponent(st) + "&city=" + encodeURIComponent(m[2]) + C);
+              }
+            } else {
+              g = await nom("q=" + encodeURIComponent(q) + "&featureType=settlement" + C);
+              if (!g && cc) {
+                await sleep(1100);
+                g = await nom("q=" + encodeURIComponent(q) + "&featureType=settlement");
+              }
+            }
+          } catch (e) {
+            limited = true;
+            break;
+          }
+          out.push({ k, lat: g ? g[0] : null, lon: g ? g[1] : null, cc: g ? g[2] : "" });
+          await env.DB.prepare("INSERT OR REPLACE INTO geo_cache (k, lat, lon, at, cc) VALUES (?,?,?,?,?)").bind(k, g ? g[0] : null, g ? g[1] : null, at, g ? g[2] || null : null).run();
+          if (i < L.length - 1) await sleep(1100);
+        }
+        return json({ ok: true, results: out, limited });
       }
       if (url.pathname === "/admin/people-map" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -17647,7 +17756,7 @@ async function peopleMap(env, ctx) {
     GC = await geoCacheLoad(env);
   } catch (e) {
   }
-  const Q = [], QK = {}, QA = [];
+  const Q = [], QK = {}, QA = [], AST = { ok: 0, wait: 0, fail: 0, none: 0, man: 0 };
   const pts = [], ageAt = /* @__PURE__ */ __name((bd, d) => {
     const b = String(bd || "").slice(0, 10), x = String(d || "").slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(b) || !/^\d{4}/.test(x)) return null;
@@ -17664,12 +17773,14 @@ async function peopleMap(env, ctx) {
         o.city = ov.city;
         o.adr = "";
       }
+      if (ov.street) o.adr = [String(ov.street).trim(), [ov.zip, ov.city || o.city].filter(Boolean).join(" ")].filter(Boolean).join(", ");
     }
     if (ov && ov.lat != null) {
       const kr0 = o.country && o.country !== "?" ? csCountry(o.country) : "Polska";
       if (kr0 !== "Polska") abroad++;
       const cty = o.city ? String(o.city).split(/[,(]/)[0].trim() : "";
-      pts.push({ lat: ov.lat, lon: ov.lon, c: cty ? cty + (kr0 === "Polska" ? "" : ", " + kr0) : kr0, ap: 0, gk: null, ak: null, adr: String(o.adr || "").slice(0, 120), k: o.k ? 1 : 0, y: o.y || "", a: o.a == null ? null : o.a, s: o.s, kr: kr0, n: String(o.n || "").slice(0, 80), id: o.id || null, lid: o.lid || null, pk: o.pk, e: String(o.e || "").slice(0, 120), t: String(o.t || "").slice(0, 60), man: 1 });
+      pts.push({ lat: ov.lat, lon: ov.lon, c: cty ? cty + (kr0 === "Polska" ? "" : ", " + kr0) : kr0, ap: 0, gk: null, ak: null, adr: String(o.adr || "").slice(0, 120), k: o.k ? 1 : 0, y: o.y || "", a: o.a == null ? null : o.a, s: o.s, kr: kr0, n: String(o.n || "").slice(0, 80), id: o.id || null, lid: o.lid || null, pk: o.pk, e: String(o.e || "").slice(0, 120), t: String(o.t || "").slice(0, 60), man: 1, ex: 1 });
+      AST.man++;
       return;
     }
     const kr = o.country && o.country !== "?" ? csCountry(o.country) : "Polska", isPl = kr === "Polska", cc = (PM_CC[kr] || [])[0];
@@ -17696,29 +17807,36 @@ async function peopleMap(env, ctx) {
       ap = 1;
       approx++;
     }
-    let ak = null;
+    let ak = null, exact = 0, afail = 0;
     const adr = String(o.adr || "").replace(/\s+/g, " ").trim();
     if (adr && /\d/.test(adr.replace(/^\d{2}-\d{3}/, "")) && /[a-ząćęłńóśźż]{3}/i.test(adr)) {
       const acc = (PM_CC[krx] || PM_CC[kr] || [])[0] || "";
       const apx = plAddrSplit(adr), aq0 = apx.city && apx.street ? apx.street + ", " + apx.city : adr;
-      const aq = aq0.replace(/(\d+[a-z]?)\s*\/\s*\d+[a-z]?/gi, "$1").replace(/\b(m\.|lok\.|mieszk\.)\s*\d+/gi, "").trim(), key = "a|" + (acc || "xx") + "|" + plFold(aq);
-      if (GC[key]) {
-        g = GC[key];
+      const aq = aq0.replace(/(\d+[a-z]?)\s*\/\s*\d+[a-z]?/gi, "$1").replace(/\b(m\.|lok\.|mieszk\.)\s*\d+/gi, "").replace(/\b(ul|al|os|pl)\.\s*/gi, "").replace(/\d{2}-\d{3}\s*/g, "").replace(/\s{2,}/g, " ").trim(), key0 = "a|" + (acc || "xx") + "|" + plFold(aq), key2 = "a2|" + (acc || "xx") + "|" + plFold(aq), key = "a3|" + (acc || "xx") + "|" + plFold(aq);
+      const hit = GC[key0] || GC[key2] || GC[key];
+      if (hit) {
+        g = hit;
         ap = 0;
-      } else if (GC[key] === void 0) {
+        AST.ok++;
+        exact = 1;
+      } else if (GC[key] === 0) {
+        AST.fail++;
+        afail = 1;
+      } else {
         ak = key;
+        AST.wait++;
         if (!QK[key]) {
           QK[key] = 1;
           QA.push({ k: key, cc: acc, q: aq });
         }
       }
-    }
+    } else AST.none++;
     if (!g && !gk) {
       miss++;
       return;
     }
     if (krx !== "Polska") abroad++;
-    pts.push(Object.assign({ lat: g ? g[0] : null, lon: g ? g[1] : null, c: city ? city + (krx === "Polska" ? "" : ", " + krx) : krx, ap: ap || (!city ? 1 : 0), gk }, base, { ak, adr: adr.slice(0, 120), kr: krx, n: String(o.n || "").slice(0, 80), id: o.id || null, lid: o.lid || null, pk: o.pk || null, e: String(o.e || "").slice(0, 120), t: String(o.t || "").slice(0, 60) }));
+    pts.push(Object.assign({ lat: g ? g[0] : null, lon: g ? g[1] : null, c: city ? city + (krx === "Polska" ? "" : ", " + krx) : krx, ap: ap || (!city ? 1 : 0), gk }, base, { ak, ex: exact, af: afail, adr: adr.slice(0, 120), kr: krx, n: String(o.n || "").slice(0, 80), id: o.id || null, lid: o.lid || null, pk: o.pk || null, e: String(o.e || "").slice(0, 120), t: String(o.t || "").slice(0, 60) }));
   }, "add1");
   const SPL = /* @__PURE__ */ __name((x) => String(x || "").split(/\s*[\/;|]\s*|\s+(?:oraz|i|and)\s+/i).map((t) => t.trim()).filter(Boolean), "SPL");
   const add = /* @__PURE__ */ __name((o) => {
@@ -17790,10 +17908,28 @@ async function peopleMap(env, ctx) {
       } else leads.push(d);
     }
   }
+  const LADR = {};
+  try {
+    for (const r of (await env.DB.prepare("SELECT ns_uid, LOWER(email) AS email, street, zip, city, address FROM legacy_leads WHERE (street IS NOT NULL AND street != '') OR (address IS NOT NULL AND address != '')").all()).results || []) {
+      const a = r.street ? [String(r.street).trim(), [r.zip, r.city].filter(Boolean).join(" ")].filter(Boolean).join(", ") : String(r.address || "").trim();
+      if (!a || !/\d/.test(a.replace(/\d{2}-\d{3}/, ""))) continue;
+      if (r.ns_uid && !LADR[r.ns_uid]) LADR[r.ns_uid] = a;
+      if (r.email && !LADR["e:" + r.email]) LADR["e:" + r.email] = a;
+    }
+  } catch (e) {
+  }
   ns.forEach((u) => {
     const sv = svOf[u.id] || {};
     const city = u.city || sv.city, first = String(u.first || "").slice(0, 10);
-    add({ pk: "ns:" + u.id, n: u.name, id: u.id, e: u.email, adr: u.adr ? [u.adr, [u.zip, city].filter(Boolean).join(" ")].filter(Boolean).join(", ") : sv.adr, city, country: u.country ? csCountry(u.country) : sv.country, k: true, y: first.slice(0, 4), a: ageAt(u.birth || sv.birth, first), s: "ns" });
+    if (!u.adr) {
+      const la = LADR[u.id] || LADR["e:" + (u.email || "")];
+      if (la) {
+        u.adr = la;
+        u.zip = "";
+        u.adrFull = 1;
+      }
+    }
+    add({ pk: "ns:" + u.id, n: u.name, id: u.id, e: u.email, adr: u.adrFull ? u.adr : u.adr ? [u.adr, [u.zip, city].filter(Boolean).join(" ")].filter(Boolean).join(", ") : sv.adr, city, country: u.country ? csCountry(u.country) : sv.country, k: true, y: first.slice(0, 4), a: ageAt(u.birth || sv.birth, first), s: "ns" });
   });
   leads.forEach((d) => add({ pk: d.pk, adr: d.adr, n: d.n, e: d.e, t: d.t, city: d.city, country: d.country, k: false, y: d.y, a: ageAt(d.birth, d.y ? d.y + "-07-01" : ""), s: "ankieta" }));
   try {
@@ -17804,12 +17940,12 @@ async function peopleMap(env, ctx) {
     for (const r of (await env.DB.prepare("SELECT * FROM legacy_leads WHERE COALESCE(merged, 0) = 0").all()).results || []) {
       if (r.ns_uid && NS[r.ns_uid]) continue;
       const d = r.course || r.consult || "";
-      add({ pk: "leg:" + r.id, lid: r.id, adr: r.address, n: r.name, e: r.email, t: r.phone, city: r.city, country: "", k: !!r.course, y: d.slice(0, 4), a: ageAt(r.birth, d), s: "stara baza" });
+      add({ pk: "leg:" + r.id, lid: r.id, adr: r.street ? [String(r.street).trim(), [r.zip, r.city].filter(Boolean).join(" ")].filter(Boolean).join(", ") : r.address, n: r.name, e: r.email, t: r.phone, city: r.city, country: "", k: !!r.course, y: d.slice(0, 4), a: ageAt(r.birth, d), s: "stara baza" });
     }
   } catch (e) {
   }
   Q.sort((a, b) => (a.cc === "pl") - (b.cc === "pl"));
-  return { ok: true, points: pts, missing: miss, abroad, approx, pending: Q.length, pend: Q, apend: QA, ccn: PM_CCN };
+  return { ok: true, points: pts, missing: miss, abroad, approx, pending: Q.length, pend: Q, apend: QA, ccn: PM_CCN, adr: AST };
 }
 __name(peopleMap, "peopleMap");
 function svParseBirth(v) {
