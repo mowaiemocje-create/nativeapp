@@ -54,6 +54,13 @@
             android:exported="false"
             android:configChanges="orientation|screenSize" />
 
+        <!-- Dziennik kursu (WebView) — osobny proces, jak mapa i test DISC -->
+        <activity
+            android:name=".CourseDiaryActivity"
+            android:process=":cdiary"
+            android:exported="false"
+            android:configChanges="orientation|screenSize" />
+
         <!-- Test DISC (WebView) — osobny proces, jak mapa: nie wplywa na nagrywanie w tle -->
         <activity
             android:name=".DiscActivity"

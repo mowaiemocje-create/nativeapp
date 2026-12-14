@@ -997,6 +997,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 renderFixPage(false);
             } else if ("ok".equals(state) && "diary".equals(page)) {
                 new DiaryPage(this, c, diaryHost()).render();
+                courseDiaryEntry(c);
             } else if ("ok".equals(state) && "stats".equals(page)) {
                 new StatsPage(this, c, new StatsPage.Host() {
                     public String token() { return nsToken(); }
@@ -1015,6 +1016,38 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 msg.setTextColor(getResources().getColor(R.color.pr_warn));
             }
         });
+    }
+
+    // 📔 Dziennik kursu: w dniach kursu stacjonarnego (albo gdy trener dal plan na dzis) otwiera sie sam —
+    // po kursie zostaje zwykly dziennik; przycisk u gory zawsze pozwala wejsc do dziennika kursu.
+    private void courseDiaryEntry(android.widget.LinearLayout c) {
+        final Button b = Ui.button(this, "📔 " + L.t("Dziennik kursu (plan ćwiczeń od trenera)"), R.color.pr_accent, false);
+        b.setOnClickListener(v -> openCourseDiary());
+        try { c.addView(b, 0); } catch (Exception e) { }
+        String q = "/cd/me?ns_token=" + NsClient.enc(nsToken()) + "&ns_email=" + NsClient.enc(nsEmail()) + "&ns_server=new";
+        NsClient.backend("GET", q, null, r -> {
+            try {
+                if (!"diary".equals(currentPage)) return;
+                org.json.JSONObject j = new org.json.JSONObject(r.body);
+                if (!j.optBoolean("ok", false)) return;
+                org.json.JSONObject co = j.optJSONObject("course"), d = j.optJSONObject("data");
+                org.json.JSONObject p = d != null ? d.optJSONObject("p") : null;
+                boolean on = co != null && co.optBoolean("on", false);
+                boolean plan = p != null && p.optJSONArray("items") != null && p.optJSONArray("items").length() > 0;
+                if (!on && !plan) return;
+                b.setText("📔 " + (on ? L.t("Dziś dzień kursu") + " " + co.optInt("day") + "/" + co.optInt("of") + " — " : "") + L.t("otwórz dziennik kursu"));
+                b.setTextColor(getResources().getColor(R.color.pr_accent));
+                String day = j.optString("day", ""), key = "cd_auto_" + day;
+                if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
+            } catch (Exception e) { }
+        });
+    }
+
+    private void openCourseDiary() {
+        android.content.Intent i = new android.content.Intent(this, CourseDiaryActivity.class);
+        i.putExtra("token", nsToken());
+        i.putExtra("email", nsEmail());
+        startActivity(i);
     }
 
     private DiaryPage.Host diaryHost() {
