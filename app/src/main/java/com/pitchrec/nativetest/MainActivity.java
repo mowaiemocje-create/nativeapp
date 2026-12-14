@@ -996,8 +996,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
             if ("ok".equals(state) && "fix".equals(page)) {
                 renderFixPage(false);
             } else if ("ok".equals(state) && "diary".equals(page)) {
-                new DiaryPage(this, c, diaryHost()).render();
-                courseDiaryEntry(c);
+                courseDiaryEntry(c, title); // najpierw sprawdzam, czy dziś dzień kursu — wtedy zwykły dziennik (ankieta) się nie pokazuje
             } else if ("ok".equals(state) && "stats".equals(page)) {
                 new StatsPage(this, c, new StatsPage.Host() {
                     public String token() { return nsToken(); }
@@ -1020,39 +1019,38 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
 
     // 📔 Dziennik kursu: w dniach kursu stacjonarnego (albo gdy trener dal plan na dzis) otwiera sie sam —
     // po kursie zostaje zwykly dziennik; przycisk u gory zawsze pozwala wejsc do dziennika kursu.
-    private void courseDiaryEntry(android.widget.LinearLayout c) {
-        final Button b = Ui.button(this, "📔 " + L.t("Dziennik kursu (plan ćwiczeń od trenera)"), R.color.pr_accent, false);
-        b.setOnClickListener(v -> openCourseDiary());
-        try { c.addView(b, 0); } catch (Exception e) { }
+    private void courseDiaryEntry(android.widget.LinearLayout c, String title) {
         String q = "/cd/me?ns_token=" + NsClient.enc(nsToken()) + "&ns_email=" + NsClient.enc(nsEmail()) + "&ns_server=new";
         NsClient.backend("GET", q, null, r -> {
+            if (!"diary".equals(currentPage)) return;
+            org.json.JSONObject j = null, co = null; boolean on = false, plan = false;
             try {
-                if (!"diary".equals(currentPage)) return;
-                org.json.JSONObject j = new org.json.JSONObject(r.body);
-                if (!j.optBoolean("ok", false)) return;
-                org.json.JSONObject co = j.optJSONObject("course"), d = j.optJSONObject("data");
-                org.json.JSONObject p = d != null ? d.optJSONObject("p") : null;
-                boolean on = co != null && co.optBoolean("on", false);
-                boolean plan = p != null && p.optJSONArray("items") != null && p.optJSONArray("items").length() > 0;
-                if (!on && !plan) return;
-                b.setText("📔 " + (on ? L.t("Dziś dzień kursu") + " " + co.optInt("day") + "/" + co.optInt("of") + " — " : "") + L.t("otwórz dziennik kursu"));
-                b.setTextColor(getResources().getColor(R.color.pr_accent));
-                if (on) courseHideOldDiary(c, b); // w dniu kursu stacjonarnego zwykły dziennik jest ukryty — wraca po kursie
-                String day = j.optString("day", ""), key = "cd_auto_" + day;
-                if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
+                j = new org.json.JSONObject(r.body);
+                if (j.optBoolean("ok", false)) {
+                    co = j.optJSONObject("course"); org.json.JSONObject d = j.optJSONObject("data"), p = d != null ? d.optJSONObject("p") : null;
+                    on = co != null && co.optBoolean("on", false);
+                    plan = p != null && p.optJSONArray("items") != null && p.optJSONArray("items").length() > 0;
+                }
             } catch (Exception e) { }
-        });
-    }
-
-    private void courseHideOldDiary(android.widget.LinearLayout c, View keep) {
-        final View note = Ui.text(this, L.t("Podczas kursu stacjonarnego wypełniasz dziennik kursu (przycisk powyżej). Zwykły dziennik wróci po kursie."), 14f, R.color.pr_muted);
-        note.setTag("cd_note");
-        final View title = c.getChildCount() > 1 && c.getChildAt(0) == keep ? c.getChildAt(1) : c.getChildCount() > 0 ? c.getChildAt(0) : null;
-        for (int i = 0; i < c.getChildCount(); i++) { View v = c.getChildAt(i); if (v != keep && v != title) v.setVisibility(View.GONE); }
-        c.addView(note, Math.max(c.indexOfChild(keep), c.indexOfChild(title)) + 1);
-        c.setOnHierarchyChangeListener(new android.view.ViewGroup.OnHierarchyChangeListener() {
-            public void onChildViewAdded(View parent, View child) { if (note.getParent() == null || !"diary".equals(currentPage)) { c.setOnHierarchyChangeListener(null); return; } if (child != keep && child != note && child != title) child.setVisibility(View.GONE); }
-            public void onChildViewRemoved(View parent, View child) { if (child == note) c.post(() -> c.setOnHierarchyChangeListener(null)); }
+            c.removeAllViews();
+            final Button b = Ui.button(this, "📔 " + (on ? L.t("Dziś dzień kursu") + " " + co.optInt("day") + "/" + co.optInt("of") + " — " + L.t("otwórz dziennik kursu") : plan ? L.t("otwórz dziennik kursu") : L.t("Dziennik kursu (plan ćwiczeń od trenera)")), R.color.pr_accent, false);
+            if (on || plan) b.setTextColor(getResources().getColor(R.color.pr_accent));
+            b.setOnClickListener(v -> openCourseDiary());
+            if (on) {
+                /* w dniu kursu stacjonarnego zwykły dziennik (ankieta dnia) się nie pokazuje — wraca po kursie */
+                c.addView(pageTitle(title));
+                c.addView(b);
+                c.addView(Ui.spacer(this, 8));
+                c.addView(Ui.text(this, L.t("Podczas kursu stacjonarnego wypełniasz dziennik kursu (przycisk powyżej). Zwykły dziennik wróci po kursie."), 14f, R.color.pr_muted));
+                String key = "cd_auto_" + j.optString("day", "");
+                if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
+                return;
+            }
+            c.addView(b);
+            android.widget.LinearLayout inner = new android.widget.LinearLayout(this);
+            inner.setOrientation(android.widget.LinearLayout.VERTICAL);
+            c.addView(inner, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+            new DiaryPage(this, inner, diaryHost()).render();
         });
     }
 
