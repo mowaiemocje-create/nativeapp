@@ -1043,6 +1043,23 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         });
     }
 
+    private long cdAutoAt = 0;
+    private void courseDiaryAuto() {
+        long now = System.currentTimeMillis(); if (now - cdAutoAt < 10 * 60 * 1000) return; cdAutoAt = now;
+        String q = "/cd/me?ns_token=" + NsClient.enc(nsToken()) + "&ns_email=" + NsClient.enc(nsEmail()) + "&ns_server=new";
+        NsClient.backend("GET", q, null, r -> {
+            try {
+                if (isFinishing()) return;
+                org.json.JSONObject j = new org.json.JSONObject(r.body);
+                if (!j.optBoolean("ok", false)) return;
+                org.json.JSONObject co = j.optJSONObject("course");
+                if (co == null || !co.optBoolean("on", false)) return;
+                String key = "cd_auto_" + j.optString("day", "");
+                if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
+            } catch (Exception e) { }
+        });
+    }
+
     private void openCourseDiary() {
         android.content.Intent i = new android.content.Intent(this, CourseDiaryActivity.class);
         i.putExtra("token", nsToken());
@@ -4088,6 +4105,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         LiveAudioData.full = Access.full(this);
         Translator.ensureRunning(this); // 📥 tryb tłumacza (konto trenera)
         if (isLoggedIn()) { Fx.saCheck(this, false, null); Fx.scCheckMine(this, false, null); } // 🪞 samoocena · 🗺 zgoda na mapę odwagi
+        if (isLoggedIn()) courseDiaryAuto(); // 📔 w dniu kursu dziennik kursu otwiera się sam (raz dziennie), niezależnie od zakładki
         refreshLock(); CatLimits.fetch(MainActivity.this, null); // 🚦 limity kategorii · 🔒 przerwa w treningu (trener wstrzymał aplikację)
         if (!badges.isEmpty()) { updateBadges(); TrainerWatch.check(this, null); }
         // nagrana rozmowa telefoniczna czeka na opis
