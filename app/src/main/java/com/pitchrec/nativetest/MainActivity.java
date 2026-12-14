@@ -1037,9 +1037,22 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 if (!on && !plan) return;
                 b.setText("📔 " + (on ? L.t("Dziś dzień kursu") + " " + co.optInt("day") + "/" + co.optInt("of") + " — " : "") + L.t("otwórz dziennik kursu"));
                 b.setTextColor(getResources().getColor(R.color.pr_accent));
+                if (on) courseHideOldDiary(c, b); // w dniu kursu stacjonarnego zwykły dziennik jest ukryty — wraca po kursie
                 String day = j.optString("day", ""), key = "cd_auto_" + day;
                 if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
             } catch (Exception e) { }
+        });
+    }
+
+    private void courseHideOldDiary(android.widget.LinearLayout c, View keep) {
+        final View note = Ui.text(this, L.t("Podczas kursu stacjonarnego wypełniasz dziennik kursu (przycisk powyżej). Zwykły dziennik wróci po kursie."), 14f, R.color.pr_muted);
+        note.setTag("cd_note");
+        final View title = c.getChildCount() > 1 && c.getChildAt(0) == keep ? c.getChildAt(1) : c.getChildCount() > 0 ? c.getChildAt(0) : null;
+        for (int i = 0; i < c.getChildCount(); i++) { View v = c.getChildAt(i); if (v != keep && v != title) v.setVisibility(View.GONE); }
+        c.addView(note, Math.max(c.indexOfChild(keep), c.indexOfChild(title)) + 1);
+        c.setOnHierarchyChangeListener(new android.view.ViewGroup.OnHierarchyChangeListener() {
+            public void onChildViewAdded(View parent, View child) { if (note.getParent() == null || !"diary".equals(currentPage)) { c.setOnHierarchyChangeListener(null); return; } if (child != keep && child != note && child != title) child.setVisibility(View.GONE); }
+            public void onChildViewRemoved(View parent, View child) { if (child == note) c.post(() -> c.setOnHierarchyChangeListener(null)); }
         });
     }
 
