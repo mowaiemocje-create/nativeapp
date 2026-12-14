@@ -7563,6 +7563,42 @@ var worker_default = {
         if (st.length) await env.DB.batch(st);
         return json({ ok: true, saved: st.length });
       }
+      if (url.pathname === "/cd/me" || url.pathname.startsWith("/cd/")) return await handleCd(request, env, url);
+      if (url.pathname === "/admin/trainer-phones") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        await trPhoneTable(env);
+        const now = Math.floor(Date.now() / 1e3);
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          const staff = (await pg.query("SELECT id::text AS id, first_name, last_name, email, phone, role FROM users WHERE deleted_at IS NULL AND role <> 'student' ORDER BY first_name, last_name")).rows;
+          const OV = {};
+          ((await env.DB.prepare("SELECT * FROM trainer_phones").all()).results || []).forEach((r) => {
+            OV[r.trainer_id] = r;
+          });
+          const me = staff.find((u) => String(u.email || "").toLowerCase() === String(who.email || "").toLowerCase());
+          if (request.method === "GET") {
+            const L = staff.map((u) => ({ id: u.id, name: ((u.first_name || "") + " " + (u.last_name || "")).trim(), email: u.email, role: u.role, ns_phone: u.phone || "", phone: (OV[u.id] || {}).phone || "", show_name: (OV[u.id] || {}).name || "" }));
+            return json({ ok: true, admin: !!who.admin, trainers: who.admin ? L : [], mine: me ? L.find((x) => x.id === me.id) : null });
+          }
+          if (request.method === "POST") {
+            const b = await request.json().catch(() => ({})), id = String(b.id || "");
+            if (!who.admin && !(me && me.id === id)) return json({ error: "Mo\u017Cesz zmieni\u0107 tylko sw\xF3j telefon" }, 403);
+            if (!staff.some((u) => u.id === id)) return json({ error: "Nie ma takiego trenera" }, 404);
+            const phone = String(b.phone || "").replace(/[^\d+ ()-]/g, "").trim().slice(0, 30), name = String(b.show_name || "").trim().slice(0, 80);
+            if (!phone && !name) await env.DB.prepare("DELETE FROM trainer_phones WHERE trainer_id = ?").bind(id).run();
+            else await env.DB.prepare("INSERT OR REPLACE INTO trainer_phones (trainer_id, phone, name, by_email, at) VALUES (?, ?, ?, ?, ?)").bind(id, phone, name, who.email, now).run();
+            return json({ ok: true });
+          }
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      }
       if (url.pathname === "/admin/geo-run" && request.method === "POST") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
@@ -8070,7 +8106,7 @@ var worker_default = {
         const R = await q("SELECT id, to_email, student_name, start_date, created_at, sent_at, deposit_at, deposit, paid_at, paid_total, price, currency, status, status_at, sys, kind, days FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND (created_at BETWEEN ? AND ? OR sent_at BETWEEN ? AND ? OR deposit_at BETWEEN ? AND ? OR paid_at BETWEEN ? AND ? OR status_at BETWEEN ? AND ? OR start_date BETWEEN ? AND ?)", t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, from, to);
         for (const r of R) {
           const b = { id: r.id, name: r.student_name, email: String(r.to_email || "").toLowerCase(), cur: r.currency || "PLN", sys: r.sys || "", days: r.days || null, kind: r.kind || "", rstart: r.start_date ? String(r.start_date).slice(0, 10) : "" };
-          if (r.created_at) add(dOf(r.created_at), "res_new", Object.assign({ txt: "rezerwacja kursu " + (r.start_date || "") }, b));
+          if (r.created_at) add(dOf(r.created_at), "res_new", Object.assign({ txt: "rezerwacja kursu " + (r.start_date || ""), amt: pcVok ? r.price : null }, b));
           if (r.sent_at) add(dOf(r.sent_at), "res_sent", Object.assign({ txt: "wys\u0142ana rezerwacja" }, b));
           if (r.deposit_at) add(dOf(r.deposit_at), "deposit", Object.assign({ txt: "zadatek", amt: pcVok ? r.deposit : null }, b));
           if (r.paid_at) add(dOf(r.paid_at), "paid", Object.assign({ txt: "zap\u0142ata za kurs", amt: pcVok ? r.paid_total || r.price : null }, b));
@@ -8124,7 +8160,7 @@ var worker_default = {
           const ems = new Set(Object.keys(EM).filter((k) => EM[k].uid === uidF));
           const one = E.filter((e) => String(e.uid || "") === uidF || e.email && ems.has(e.email));
           one.sort((a, b) => a.d.localeCompare(b.d));
-          return json({ ok: true, from, to, uid: uidF, events: one });
+          return json({ ok: true, from, to, uid: uidF, events: one, locked: !pcVok });
         }
         const yrs = [];
         for (let y = +from.slice(0, 4); y <= +to.slice(0, 4); y++) yrs.push(y);
@@ -8133,7 +8169,7 @@ var worker_default = {
           if (inR(d)) E.push({ d, t: "bday", uid: b.uid || "", lid: b.lid || "", name: b.name, txt: "urodziny \xB7 " + (y - +b.birth.slice(0, 4)) + " lat" });
         }
         E.sort((a, b) => a.d.localeCompare(b.d));
-        return json({ ok: true, from, to, events: E });
+        return json({ ok: true, from, to, events: E, locked: !pcVok });
       }
       if (url.pathname.startsWith("/admin/course-log")) {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -8350,9 +8386,23 @@ var worker_default = {
       if (url.pathname === "/admin/course-len/bulk" && request.method === "POST") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
-        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
         const b = await request.json().catch(() => ({})), items = Array.isArray(b.items) ? b.items.slice(0, 2e3) : [];
         await clTable(env);
+        if (!who.admin) {
+          const t0 = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10);
+          if (items.length !== 1 || !(items[0].hidden || items[0].conf) || !(String(items[0].created || "") >= t0)) return json({ error: "Tylko administrator" }, 403);
+        }
+        if (items.length && items.every((it) => it.conf !== void 0 && it.hidden === void 0)) {
+          const st2 = [];
+          for (const it of items) {
+            const uid = String(it.uid || "").slice(0, 40), cr = String(it.created || "").slice(0, 20);
+            if (!uid || !/^(\d{4}-\d{2}-\d{2}|x\d{6,16})$/.test(cr)) continue;
+            st2.push(env.DB.prepare("INSERT INTO course_len (uid, created, conf, by_email, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET conf = excluded.conf, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, it.conf ? 1 : 0, who.email, Math.floor(Date.now() / 1e3)));
+          }
+          for (let i = 0; i < st2.length; i += 50) await env.DB.batch(st2.slice(i, i + 50));
+          return json({ ok: true, saved: st2.length });
+        }
         const st = [];
         const at = Math.floor(Date.now() / 1e3);
         for (const it of items) {
@@ -8504,13 +8554,20 @@ var worker_default = {
           if (!xr) return json({ error: "Nie ma kursu dodanego r\u0119cznie" }, 404);
           const pick = /* @__PURE__ */ __name((k) => xr[k] != null && xr[k] !== "" ? xr[k] : cur ? cur[k] : null, "pick");
           await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra, gcal_ids, res_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?) ON CONFLICT(uid, created) DO UPDATE SET days = excluded.days, kind = excluded.kind, note = excluded.note, by_email = excluded.by_email, at = excluded.at, sys = excluded.sys, price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, sessions = excluded.sessions, hidden = 0, gcal_ids = excluded.gcal_ids, res_id = excluded.res_id").bind(uid, cr, pick("days"), pick("kind"), pick("note") || "", who.email, Math.floor(Date.now() / 1e3), pick("sys"), who.admin || !(cur && cur.price != null) ? pick("price") : cur.price, pick("currency") || "PLN", pick("cstart"), pick("cend"), pick("dates"), pick("sessions"), pick("gcal_ids"), pick("res_id")).run();
+          try {
+            await env.DB.prepare("UPDATE course_len SET nodates = 0 WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          } catch (e) {
+          }
           await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, xf).run();
           return json({ ok: true, merged: true });
         }
         if (b.del) {
           await dropG();
           if (cr.startsWith("x")) await env.DB.prepare("DELETE FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).run();
-          else if (cur) await env.DB.prepare("UPDATE course_len SET dates = NULL, cstart = NULL, cend = NULL, days = NULL, gcal_ids = NULL WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          else {
+            await clTable(env);
+            await env.DB.prepare("INSERT INTO course_len (uid, created, by_email, at, nodates) VALUES (?, ?, ?, ?, 1) ON CONFLICT(uid, created) DO UPDATE SET dates = NULL, cstart = NULL, cend = NULL, days = NULL, gcal_ids = NULL, nodates = 1, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, who.email, Math.floor(Date.now() / 1e3)).run();
+          }
           return json({ ok: true, deleted: true });
         }
         const dl = [...new Set((Array.isArray(b.dates) ? b.dates : []).map(String).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)))].sort().slice(0, 40);
@@ -8576,7 +8633,15 @@ var worker_default = {
           const ex = await env.DB.prepare("SELECT price FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).first();
           if (!ex || Number(ex.price) !== Math.round(Number(b.price))) return json({ error: "Zmiana ceny wymaga otwartego sejfu" }, 423);
         }
-        const pr = b.price === "" || b.price == null || !isFinite(Number(b.price)) ? null : Math.round(Number(b.price)), isD = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "isD");
+        let pr = b.price === "" || b.price == null || !isFinite(Number(b.price)) ? null : Math.round(Number(b.price));
+        const isD = /* @__PURE__ */ __name((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : null, "isD");
+        if (b.price === void 0) {
+          const ex = await env.DB.prepare("SELECT price, currency FROM course_len WHERE uid = ? AND created = ?").bind(uid, cr).first();
+          if (ex) {
+            pr = ex.price;
+            if (ex.currency && !b.currency) b.currency = ex.currency;
+          }
+        }
         const dl = Array.isArray(b.dates) ? [...new Set(b.dates.map(isD).filter(Boolean))].sort().slice(0, 15) : [];
         let cs = isD(b.cstart), ce = isD(b.cend);
         if (dl.length) {
@@ -8590,6 +8655,12 @@ var worker_default = {
         }
         if (d != null && (!isFinite(d) || d < 0 || d > 60)) return json({ error: "Dni: 0\u201360" }, 400);
         await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid, created) DO UPDATE SET sessions = excluded.sessions, hidden = excluded.hidden, extra = excluded.extra, days = excluded.days, kind = excluded.kind, note = excluded.note, sys = excluded.sys, price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, by_email = excluded.by_email, at = excluded.at").bind(uid, cr, d, String(b.kind || "").slice(0, 40), String(b.note || "").slice(0, 300), String(who.email || ""), Math.floor(Date.now() / 1e3), sy || null, pr, String(b.currency || "PLN").slice(0, 5), cs, ce, dl.length ? JSON.stringify(dl) : null, ss, b.hidden ? 1 : 0, b.extra || cr.startsWith("x") ? 1 : 0).run();
+        if (cs || dl.length) {
+          try {
+            await env.DB.prepare("UPDATE course_len SET nodates = 0 WHERE uid = ? AND created = ?").bind(uid, cr).run();
+          } catch (e) {
+          }
+        }
         return json({ ok: true });
       }
       if (url.pathname === "/admin/r2-usage" && request.method === "GET") {
@@ -16849,7 +16920,7 @@ function csEnrich(uid, cs, recU, sysU, ML, statDays, CTU, RSU) {
       c.currency = c.mprice != null ? m.currency || "PLN" : cp ? cp[1] : "PLN";
       c.price_src = c.mprice != null ? "r\u0119cznie" : cp ? cp[2] : "";
     }
-    const ad = c.contract && c.contract.start ? [c.contract.start, c.contract.end, "umowa"] : c.res && c.res.start ? [c.res.start, c.res.days ? csShift(c.res.start, c.res.days - 1) : "", "rezerwacja"] : c.no === 1 ? c.stay ? [c.stay.from, c.stay.to, "pobyt z harmonogramu"] : ["", "", ""] : [c.fl_from, c.fl_to, "regu\u0142a 3 dni"];
+    const ad = m && m.nodates ? ["", "", "bez dni"] : c.contract && c.contract.start ? [c.contract.start, c.contract.end, "umowa"] : c.res && c.res.start ? [c.res.start, c.res.days ? csShift(c.res.start, c.res.days - 1) : "", "rezerwacja"] : c.no === 1 ? c.stay ? [c.stay.from, c.stay.to, "pobyt z harmonogramu"] : ["", "", ""] : [c.fl_from, c.fl_to, "regu\u0142a 3 dni"];
     c.cstart = c.mcstart || ad[0] || "";
     c.cend = c.mcend || ad[1] || "";
     c.cdate_src = c.mcstart || c.mcend ? "r\u0119cznie" : ad[2];
@@ -17340,7 +17411,7 @@ async function dupFind(env, minScore) {
 __name(dupFind, "dupFind");
 async function clTable(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS course_len (uid TEXT NOT NULL, created TEXT NOT NULL, days INTEGER, kind TEXT, note TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (uid, created))").run();
-  for (const c of ["sys TEXT", "price INTEGER", "currency TEXT", "cstart TEXT", "cend TEXT", "dates TEXT", "sessions INTEGER", "hidden INTEGER", "extra INTEGER"]) {
+  for (const c of ["sys TEXT", "price INTEGER", "currency TEXT", "cstart TEXT", "cend TEXT", "dates TEXT", "sessions INTEGER", "hidden INTEGER", "extra INTEGER", "nodates INTEGER", "conf INTEGER"]) {
     try {
       await env.DB.prepare("ALTER TABLE course_len ADD COLUMN " + c).run();
     } catch (e) {
@@ -18025,7 +18096,7 @@ async function courseInfo(env, sid) {
   await clTable(env);
   const ML = {};
   try {
-    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra, nodates, conf FROM course_len WHERE uid = ?").bind(sid).all()).results || []).forEach((r) => {
       ML[r.uid + "|" + r.created] = r;
     });
   } catch (e) {
@@ -18086,7 +18157,12 @@ async function courseInfo(env, sid) {
     m_sys: c.msys ? c.sys : "",
     hidden: !!c.hidden,
     extra: !!c.extra,
-    res_id: (ML[sid + "|" + c.created] || {}).res_id || null
+    res_id: (ML[sid + "|" + c.created] || {}).res_id || null,
+    merged_from_ns: c.merged_from_ns || null,
+    conf: !!(ML[sid + "|" + (c.merged_from_ns || c.created)] || {}).conf,
+    has_res: !!c.res,
+    has_contract: !!c.contract,
+    nodates: !!(ML[sid + "|" + c.created] || {}).nodates
   })) };
 }
 __name(courseInfo, "courseInfo");
@@ -18179,7 +18255,7 @@ async function courseStats(env, F) {
   await clTable(env);
   const ML = {};
   try {
-    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra FROM course_len").all()).results || []).forEach((r) => {
+    ((await env.DB.prepare("SELECT uid, created, days, kind, note, sys, price, currency, cstart, cend, dates, sessions, hidden, extra, nodates, conf FROM course_len").all()).results || []).forEach((r) => {
       ML[r.uid + "|" + r.created] = r;
     });
   } catch (e) {
@@ -25309,6 +25385,254 @@ async function contactCallTrainerSet(env, b) {
   return { ok: true };
 }
 __name(contactCallTrainerSet, "contactCallTrainerSet");
+async function cdTables(env) {
+  const q = [
+    "CREATE TABLE IF NOT EXISTS cd_item (id INTEGER PRIMARY KEY AUTOINCREMENT, sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, kind TEXT, cat TEXT, name TEXT, instr TEXT, goal TEXT, reps INTEGER, sets INTEGER, dur TEXT, target TEXT, place TEXT, req INTEGER, mode TEXT, partner TEXT, media TEXT, note TEXT, ord INTEGER, by_email TEXT, at INTEGER)",
+    "CREATE INDEX IF NOT EXISTS cd_item_sd ON cd_item (sid, day)",
+    "CREATE TABLE IF NOT EXISTS cd_status (item_id INTEGER NOT NULL, who TEXT NOT NULL, status TEXT, note TEXT, together INTEGER, at INTEGER, PRIMARY KEY (item_id, who))",
+    "CREATE TABLE IF NOT EXISTS cd_entry (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, data TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
+    "CREATE TABLE IF NOT EXISTS cd_person (sid TEXT PRIMARY KEY, child_name TEXT, child_birth TEXT, pin_hash TEXT, at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS cd_stage (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, stage TEXT, PRIMARY KEY (sid, who, day))",
+    "CREATE TABLE IF NOT EXISTS cd_lib (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, cat TEXT, name TEXT, instr TEXT, reps INTEGER, sets INTEGER, dur TEXT, target TEXT, mode TEXT, hidden INTEGER DEFAULT 0, by_email TEXT, at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS cd_tnote (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, text TEXT, goal TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
+  ];
+  for (const s of q) await env.DB.prepare(s).run();
+}
+__name(cdTables, "cdTables");
+var CD_CATS = { A: "Napinanie i rozlu\u017Anianie cia\u0142a (Jacobson)", B: "Skanowanie cia\u0142a", C: "Wydychanie samog\u0142osek", D: "Samog\u0142oski z technik\u0105 rezonansu", E: "Sylaby", F: "Intonacja samog\u0142osek", G: "Intonacja sylab", H: "Inne \u0107wiczenia", T: "Zadania komunikacyjne" };
+var CD_LIB0 = [
+  ["ex", "A", "Napinanie i rozlu\u017Anianie d\u0142oni i przedramion", "Zaci\u015Bnij pi\u0119\u015Bci na 5 sekund, potem powoli rozlu\u017Anij i poczuj r\xF3\u017Cnic\u0119 przez 10\u201315 sekund."],
+  ["ex", "A", "Napinanie i rozlu\u017Anianie ramion i bark\xF3w", "Unie\u015B barki do uszu, przytrzymaj 5 sekund, opu\u015B\u0107 i rozlu\u017Anij."],
+  ["ex", "A", "Napinanie i rozlu\u017Anianie twarzy i szcz\u0119ki", "Zaci\u015Bnij z\u0119by i zmarszcz twarz na 5 sekund, potem rozlu\u017Anij szcz\u0119k\u0119 i policzki."],
+  ["ex", "A", "Napinanie i rozlu\u017Anianie brzucha i plec\xF3w", "Napnij brzuch i plecy na 5 sekund, rozlu\u017Anij z wydechem."],
+  ["ex", "A", "Napinanie i rozlu\u017Anianie n\xF3g i st\xF3p", "Napnij uda i \u0142ydki, podkurcz palce st\xF3p na 5 sekund, rozlu\u017Anij."],
+  ["ex", "A", "Pe\u0142ny cykl \u2013 kolejne partie cia\u0142a", "Kolejno: d\u0142onie, ramiona, twarz, szyja, brzuch, nogi \u2014 ka\u017Cda partia: napi\u0119cie i rozlu\u017Anienie."],
+  ["ex", "A", "Rozlu\u017Anianie ca\u0142ego cia\u0142a", "Le\u017C\u0105c lub siedz\u0105c wygodnie, rozlu\u017Aniaj kolejno ca\u0142e cia\u0142o z ka\u017Cdym wydechem."],
+  ["ex", "B", "Pe\u0142ne skanowanie cia\u0142a", "Przeno\u015B uwag\u0119 od st\xF3p do czubka g\u0142owy, zauwa\u017Caj\u0105c, gdzie jest napi\u0119cie, a gdzie rozlu\u017Anienie."],
+  ["ex", "B", "Kr\xF3tkie skanowanie: twarz, szcz\u0119ka, szyja", "Sprawd\u017A czo\u0142o, oczy, szcz\u0119k\u0119, j\u0119zyk i szyj\u0119 \u2014 rozlu\u017Anij to, co napi\u0119te."],
+  ["ex", "B", "Kr\xF3tkie skanowanie: oddech i klatka piersiowa", "Obserwuj oddech, nie zmieniaj\u0105c go; zauwa\u017C ruch brzucha i klatki piersiowej."],
+  ["ex", "B", "Zauwa\u017Canie napi\u0119cia i rozlu\u017Anienia", "W ci\u0105gu dnia kilka razy zatrzymaj si\u0119 i sprawd\u017A, kt\xF3re miejsca s\u0105 napi\u0119te."],
+  ["ex", "C", "Wydychanie samog\u0142osek (A E I O U Y)", "Spokojny wdech, na wydechu wybrzmiewa samog\u0142oska \u2014 wed\u0142ug wzorca z zaj\u0119\u0107."],
+  ["ex", "C", "Wydychanie wybranej samog\u0142oski", "\u0106wicz samog\u0142osk\u0119 wskazan\u0105 przez trenera, w podanej liczbie serii i powt\xF3rze\u0144."],
+  ["ex", "D", "Wydychanie samog\u0142osek z technik\u0105 rezonansu", "Samog\u0142oski z rezonansem \u2014 dok\u0142adnie tak, jak na zaj\u0119ciach."],
+  ["ex", "D", "Wybrana samog\u0142oska z rezonansem", "Utrwalaj rezonans na samog\u0142osce wskazanej przez trenera."],
+  ["ex", "E", "Sylaby otwarte", "Sylaby wskazane przez trenera (np. ma, me, mi, mo, mu)."],
+  ["ex", "E", "Uk\u0142ady sylab z zaj\u0119\u0107", "Uk\u0142ady sylab ustalone na zaj\u0119ciach, w podanej kolejno\u015Bci."],
+  ["ex", "E", "Utrwalanie sylab z zaj\u0119\u0107", "Powtarzaj sylaby wprowadzone dzi\u015B na zaj\u0119ciach."],
+  ["ex", "F", "Intonacja samog\u0142osek \u2013 wzorzec trenera", "Intonacja na wybranych samog\u0142oskach wed\u0142ug wzorca z zaj\u0119\u0107."],
+  ["ex", "G", "Intonacja sylab \u2013 wzorzec i serie trenera", "Intonacja na wybranych sylabach, w seriach ustalonych przez trenera."],
+  ["task", "T", "Przywitanie si\u0119 kartk\u0105", "Napisz na kartce kr\xF3tkie powitanie i poka\u017C je wybranej osobie.", "kartka"],
+  ["task", "T", "Po\u017Cegnanie kartk\u0105", "Napisz na kartce po\u017Cegnanie i poka\u017C je przy wyj\u015Bciu.", "kartka"],
+  ["task", "T", "Wiadomo\u015B\u0107 dla kogo\u015B z rodziny", "Napisz wiadomo\u015B\u0107 lub kilka s\u0142\xF3w dla kogo\u015B z rodziny i przeka\u017C j\u0105.", "pisanie"],
+  ["task", "T", "Informacja w realnej sytuacji (kartka)", "Przeka\u017C informacj\u0119 w prawdziwej sytuacji za pomoc\u0105 kartki (np. w sklepie).", "kartka"],
+  ["task", "T", "Pro\u015Bba lub potrzeba bez u\u017Cycia g\u0142osu", "Zakomunikuj pro\u015Bb\u0119 lub potrzeb\u0119 gestem albo na kartce.", "gest"],
+  ["task", "T", "Zam\xF3wienie jedzenia", "Zam\xF3w jedzenie w realnej sytuacji sposobem ustalonym z trenerem.", "g\u0142os"],
+  ["task", "T", "Pierwsze s\u0142owa w realnej sytuacji", "U\u017Cyj pierwszych s\u0142\xF3w nowym sposobem w prostej, prawdziwej sytuacji.", "g\u0142os"]
+];
+var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
+async function cdCourse(env, sid, day) {
+  try {
+    const ci = await courseInfo(env, sid);
+    for (const c of ci.courses || []) {
+      if (c.hidden) continue;
+      const ds = (c.dates || []).filter(Boolean);
+      const i = ds.indexOf(day);
+      if (i >= 0) return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "" };
+    }
+    let last = null;
+    for (const c of ci.courses || []) {
+      if (c.hidden) continue;
+      const ds = (c.dates || []).filter(Boolean);
+      if (ds.length && ds[0] <= day && (!last || ds[0] > last.dates[0])) last = { dates: ds, sys: c.m_sys || c.sys || "", created: c.created };
+    }
+    return { on: false, last };
+  } catch (e) {
+    return { on: false };
+  }
+}
+__name(cdCourse, "cdCourse");
+async function cdLoad(env, sid, day, whoList) {
+  const items = (await env.DB.prepare("SELECT * FROM cd_item WHERE sid = ? AND day = ? ORDER BY ord, id").bind(sid, day).all()).results || [];
+  const ids = items.map((x) => x.id), st = {};
+  if (ids.length) for (const r of (await env.DB.prepare("SELECT * FROM cd_status WHERE item_id IN (" + ids.map(() => "?").join(",") + ")").bind(...ids).all()).results || []) (st[r.item_id] = st[r.item_id] || {})[r.who] = { status: r.status, note: r.note || "", together: !!r.together, at: r.at };
+  const out = {};
+  for (const w of whoList) {
+    const E = await env.DB.prepare("SELECT data, at FROM cd_entry WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
+    const S = await env.DB.prepare("SELECT stage FROM cd_stage WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
+    const mine = items.filter((x) => x.who === w || x.who === "pc");
+    out[w] = { stage: S ? S.stage : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null };
+    if (w === "p") out.p.partner = items.filter((x) => x.who === "c" && x.partner).map((x) => ({ id: x.id, name: x.name, partner: x.partner, st: (st[x.id] || {}).c || null }));
+  }
+  return out;
+}
+__name(cdLoad, "cdLoad");
+async function cdHash(sid, pin) {
+  const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cd|" + sid + "|" + pin));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+__name(cdHash, "cdHash");
+function cdDefStage(c) {
+  return !c || !c.on ? "C" : c.day <= 2 ? "A" : "B";
+}
+__name(cdDefStage, "cdDefStage");
+async function handleCd(request, env, url) {
+  await cdTables(env);
+  const now = Math.floor(Date.now() / 1e3), P = url.pathname, body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+  const gp = /* @__PURE__ */ __name((k) => url.searchParams.get(k) || body[k] || "", "gp");
+  const today = new Date(Date.now() + 36e5).toISOString().slice(0, 10);
+  const day = cdIsDay(gp("date")) ? gp("date") : today;
+  if (!P.startsWith("/cd/admin")) {
+    const tok = gp("ns_token"), em = gp("ns_email"), srv = gp("ns_server");
+    if (!await validateNsToken(tok, em, srv)) return json({ error: "Zaloguj si\u0119 ponownie" }, 401);
+    const me = await nsUserByEmail(env, em);
+    if (!me || !me.id) return json({ error: "Nie znaleziono konta" }, 404);
+    const sid2 = String(me.id), person = await env.DB.prepare("SELECT child_name, child_birth, pin_hash FROM cd_person WHERE sid = ?").bind(sid2).first();
+    const hasChild = !!(person && person.child_name);
+    const whoOk = /* @__PURE__ */ __name((w) => w === "p" || w === "c" && hasChild, "whoOk");
+    if (P === "/cd/me" && request.method === "GET") {
+      const only = gp("who") === "c" && hasChild ? ["c"] : hasChild ? ["p", "c"] : ["p"], course = await cdCourse(env, sid2, day), D = await cdLoad(env, sid2, day, only);
+      for (const w of only) if (!D[w].stage) D[w].stage = cdDefStage(course);
+      if (only.length === 1 && only[0] === "c") delete D.p;
+      let name = "";
+      try {
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          const u = (await pg.query("SELECT first_name, birthdate::text AS bd FROM users WHERE id::text = $1", [sid2])).rows[0];
+          if (u) {
+            name = u.first_name || "";
+            D._birth = u.bd || null;
+          }
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      } catch (e) {
+      }
+      return json({ ok: true, day, today, name, birth: D._birth || null, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: { p: D.p, c: D.c } });
+    }
+    if (P === "/cd/status" && request.method === "POST") {
+      const w = String(body.who || "p");
+      if (!whoOk(w)) return json({ error: "Brak dost\u0119pu" }, 403);
+      const it = await env.DB.prepare("SELECT id, who FROM cd_item WHERE id = ? AND sid = ?").bind(Number(body.item_id) || 0, sid2).first();
+      if (!it || !(it.who === w || it.who === "pc")) return json({ error: "Nie ma takiego zadania" }, 404);
+      const okS = ["done", "part", "help", "skip", "talk", "stop", "todo", "prep", ""];
+      const s = String(body.status || "");
+      if (!okS.includes(s)) return json({ error: "Z\u0142y status" }, 400);
+      await env.DB.prepare("INSERT INTO cd_status (item_id, who, status, note, together, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(item_id, who) DO UPDATE SET status = excluded.status, note = excluded.note, together = excluded.together, at = excluded.at").bind(it.id, w, s, String(body.note || "").slice(0, 1e3), body.together ? 1 : 0, now).run();
+      return json({ ok: true });
+    }
+    if (P === "/cd/entry" && request.method === "POST") {
+      const w = String(body.who || "p");
+      if (!whoOk(w)) return json({ error: "Brak dost\u0119pu" }, 403);
+      const data = JSON.stringify(body.data || {});
+      if (data.length > 2e4) return json({ error: "Za d\u0142ugi wpis" }, 400);
+      await env.DB.prepare("INSERT INTO cd_entry (sid, who, day, data, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sid, who, day) DO UPDATE SET data = excluded.data, at = excluded.at").bind(sid2, w, day, data, now).run();
+      return json({ ok: true, at: now });
+    }
+    if (P === "/cd/pin" && request.method === "POST") {
+      const pin = String(body.pin || "").trim();
+      if (!/^\d{4,8}$/.test(pin)) return json({ error: "PIN: 4\u20138 cyfr" }, 400);
+      if (body.set) {
+        if (person && person.pin_hash && !(body.old && await cdHash(sid2, String(body.old)) === person.pin_hash)) return json({ error: "Podaj obecny PIN" }, 403);
+        await env.DB.prepare("INSERT INTO cd_person (sid, pin_hash, at) VALUES (?, ?, ?) ON CONFLICT(sid) DO UPDATE SET pin_hash = excluded.pin_hash, at = excluded.at").bind(sid2, await cdHash(sid2, pin), now).run();
+        return json({ ok: true });
+      }
+      return json({ ok: !!(person && person.pin_hash && await cdHash(sid2, pin) === person.pin_hash) });
+    }
+    if (P === "/cd/history" && request.method === "GET") {
+      const w = gp("who") === "c" && hasChild ? "c" : "p";
+      const a = ((await env.DB.prepare("SELECT DISTINCT day FROM cd_item WHERE sid = ? AND (who = ? OR who = 'pc') UNION SELECT day FROM cd_entry WHERE sid = ? AND who = ? ORDER BY day DESC LIMIT 120").bind(sid2, w, sid2, w).all()).results || []).map((r) => r.day);
+      return json({ ok: true, days: a });
+    }
+    return json({ error: "Nieznane polecenie" }, 404);
+  }
+  const who = await contactAuth(env, gp("ns_token"), gp("ns_email"), gp("ns_server"));
+  if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+  if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+  const sid = String(gp("sid") || "").slice(0, 60);
+  if (P === "/cd/admin/lib") {
+    if (request.method === "POST") {
+      if (body.del) {
+        await env.DB.prepare("UPDATE cd_lib SET hidden = 1 WHERE id = ?").bind(Number(body.del) || 0).run();
+      } else {
+        const n = String(body.name || "").trim().slice(0, 160);
+        if (!n) return json({ error: "Wpisz nazw\u0119" }, 400);
+        await env.DB.prepare("INSERT INTO cd_lib (kind, cat, name, instr, reps, sets, dur, target, mode, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").bind(body.kind === "task" ? "task" : "ex", String(body.cat || "H").slice(0, 2), n, String(body.instr || "").slice(0, 2e3), Number(body.reps) || null, Number(body.sets) || null, String(body.dur || "").slice(0, 40), String(body.target || "").slice(0, 80), String(body.mode || "").slice(0, 20), who.email, now).run();
+      }
+    }
+    const L = CD_LIB0.map((x, i) => ({ id: "s" + i, kind: x[0], cat: x[1], name: x[2], instr: x[3], mode: x[4] || "" })).concat(((await env.DB.prepare("SELECT * FROM cd_lib WHERE COALESCE(hidden, 0) = 0 ORDER BY id").all()).results || []).map((r) => Object.assign(r, { own: 1 })));
+    return json({ ok: true, cats: CD_CATS, lib: L });
+  }
+  if (!sid) return json({ error: "Brak kursanta" }, 400);
+  if (P === "/cd/admin" && request.method === "GET") {
+    const person = await env.DB.prepare("SELECT child_name, child_birth, pin_hash FROM cd_person WHERE sid = ?").bind(sid).first(), hasChild = !!(person && person.child_name);
+    const course = await cdCourse(env, sid, day), W = hasChild ? ["p", "c"] : ["p"], D = await cdLoad(env, sid, day, W);
+    for (const w of W) {
+      if (!D[w].stage) D[w].stage = cdDefStage(course);
+      const t = await env.DB.prepare("SELECT text, goal, by_email, at FROM cd_tnote WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
+      D[w].tnote = t || null;
+    }
+    return json({ ok: true, day, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: D });
+  }
+  if (P === "/cd/admin/item" && request.method === "POST") {
+    if (body.del) {
+      await env.DB.prepare("DELETE FROM cd_item WHERE id = ? AND sid = ?").bind(Number(body.del) || 0, sid).run();
+      await env.DB.prepare("DELETE FROM cd_status WHERE item_id = ?").bind(Number(body.del) || 0).run();
+      return json({ ok: true });
+    }
+    const w = ["p", "c", "pc"].includes(body.who) ? body.who : "p", f = /* @__PURE__ */ __name((k, n) => String(body[k] || "").slice(0, n), "f"), I = /* @__PURE__ */ __name((k) => body[k] === "" || body[k] == null || !isFinite(Number(body[k])) ? null : Math.max(0, Math.round(Number(body[k]))), "I");
+    if (!f("name", 160).trim()) return json({ error: "Wpisz nazw\u0119" }, 400);
+    const vals = [w, body.kind === "task" ? "task" : "ex", f("cat", 4), f("name", 160).trim(), f("instr", 2e3), f("goal", 300), I("reps"), I("sets"), f("dur", 40), f("target", 80), ["zaj", "sam", "wsp"].includes(body.place) ? body.place : "sam", body.req ? 1 : 0, f("mode", 20), f("partner", 1e3), f("media", 400), f("note", 1e3)];
+    if (body.id) {
+      await env.DB.prepare("UPDATE cd_item SET who=?, kind=?, cat=?, name=?, instr=?, goal=?, reps=?, sets=?, dur=?, target=?, place=?, req=?, mode=?, partner=?, media=?, note=?, by_email=?, at=? WHERE id = ? AND sid = ?").bind(...vals, who.email, now, Number(body.id), sid).run();
+      return json({ ok: true, id: Number(body.id) });
+    }
+    const mx = await env.DB.prepare("SELECT COALESCE(MAX(ord), 0) AS m FROM cd_item WHERE sid = ? AND day = ?").bind(sid, day).first();
+    const r = await env.DB.prepare("INSERT INTO cd_item (sid, who, kind, cat, name, instr, goal, reps, sets, dur, target, place, req, mode, partner, media, note, by_email, at, day, ord) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(sid, ...vals, who.email, now, day, (mx ? mx.m : 0) + 1).run();
+    return json({ ok: true, id: r.meta && r.meta.last_row_id });
+  }
+  if (P === "/cd/admin/copy" && request.method === "POST") {
+    const from = String(body.from || "");
+    if (!cdIsDay(from)) return json({ error: "Z\u0142y dzie\u0144" }, 400);
+    const L = (await env.DB.prepare("SELECT * FROM cd_item WHERE sid = ? AND day = ? ORDER BY ord, id").bind(sid, from).all()).results || [];
+    let n = 0;
+    for (const x of L) {
+      await env.DB.prepare("INSERT INTO cd_item (sid, who, day, kind, cat, name, instr, goal, reps, sets, dur, target, place, req, mode, partner, media, note, ord, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(sid, x.who, day, x.kind, x.cat, x.name, x.instr, x.goal, x.reps, x.sets, x.dur, x.target, x.place, x.req, x.mode, x.partner, x.media, x.note, x.ord, who.email, now).run();
+      n++;
+    }
+    return json({ ok: true, copied: n });
+  }
+  if (P === "/cd/admin/stage" && request.method === "POST") {
+    const w = body.who === "c" ? "c" : "p", s = ["A", "B", "C"].includes(body.stage) ? body.stage : null;
+    if (!s) return json({ error: "Etap A, B albo C" }, 400);
+    await env.DB.prepare("INSERT INTO cd_stage (sid, who, day, stage) VALUES (?, ?, ?, ?) ON CONFLICT(sid, who, day) DO UPDATE SET stage = excluded.stage").bind(sid, w, day, s).run();
+    return json({ ok: true });
+  }
+  if (P === "/cd/admin/child" && request.method === "POST") {
+    const n = String(body.child_name || "").trim().slice(0, 80), b = cdIsDay(body.child_birth) ? body.child_birth : null;
+    await env.DB.prepare("INSERT INTO cd_person (sid, child_name, child_birth, at) VALUES (?, ?, ?, ?) ON CONFLICT(sid) DO UPDATE SET child_name = excluded.child_name, child_birth = excluded.child_birth, at = excluded.at").bind(sid, n || null, b, now).run();
+    if (body.reset_pin) await env.DB.prepare("UPDATE cd_person SET pin_hash = NULL WHERE sid = ?").bind(sid).run();
+    return json({ ok: true });
+  }
+  if (P === "/cd/admin/tnote" && request.method === "POST") {
+    const w = body.who === "c" ? "c" : "p";
+    await env.DB.prepare("INSERT INTO cd_tnote (sid, who, day, text, goal, by_email, at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(sid, who, day) DO UPDATE SET text = excluded.text, goal = excluded.goal, by_email = excluded.by_email, at = excluded.at").bind(sid, w, day, String(body.text || "").slice(0, 4e3), String(body.goal || "").slice(0, 1e3), who.email, now).run();
+    return json({ ok: true });
+  }
+  if (P === "/cd/admin/days" && request.method === "GET") {
+    const a = (await env.DB.prepare("SELECT day, COUNT(*) AS n FROM cd_item WHERE sid = ? GROUP BY day ORDER BY day DESC LIMIT 120").bind(sid).all()).results || [], b = (await env.DB.prepare("SELECT day, who FROM cd_entry WHERE sid = ? ORDER BY day DESC LIMIT 200").bind(sid).all()).results || [];
+    return json({ ok: true, plan: a, entries: b });
+  }
+  return json({ error: "Nieznane polecenie" }, 404);
+}
+__name(handleCd, "handleCd");
+async function trPhoneTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS trainer_phones (trainer_id TEXT PRIMARY KEY, phone TEXT, name TEXT, by_email TEXT, at INTEGER)").run();
+}
+__name(trPhoneTable, "trPhoneTable");
 async function studentTrainers(env, pg, sid) {
   const ids = /* @__PURE__ */ new Set();
   const out = [];
@@ -25324,6 +25648,17 @@ async function studentTrainers(env, pg, sid) {
   try {
     for (const u of (await pg.query(`SELECT id::text AS id, first_name, last_name, phone, role FROM users WHERE deleted_at IS NULL AND id::text = ANY($1::text[])`, [[...ids]])).rows)
       if (u.role !== "student") out.push({ id: u.id, name: ((u.first_name || "") + " " + (u.last_name || "")).trim() || "Trener", phone: u.phone || "" });
+  } catch (e) {
+  }
+  try {
+    await trPhoneTable(env);
+    for (const t of out) {
+      const r = await env.DB.prepare("SELECT phone, name FROM trainer_phones WHERE trainer_id = ?").bind(t.id).first();
+      if (r) {
+        if (r.phone) t.phone = r.phone;
+        if (r.name) t.name = r.name;
+      }
+    }
   } catch (e) {
   }
   try {
