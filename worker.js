@@ -25394,7 +25394,9 @@ async function cdTables(env) {
     "CREATE TABLE IF NOT EXISTS cd_person (sid TEXT PRIMARY KEY, child_name TEXT, child_birth TEXT, pin_hash TEXT, at INTEGER)",
     "CREATE TABLE IF NOT EXISTS cd_stage (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, stage TEXT, PRIMARY KEY (sid, who, day))",
     "CREATE TABLE IF NOT EXISTS cd_lib (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, cat TEXT, name TEXT, instr TEXT, reps INTEGER, sets INTEGER, dur TEXT, target TEXT, mode TEXT, hidden INTEGER DEFAULT 0, by_email TEXT, at INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cd_tnote (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, text TEXT, goal TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
+    "CREATE TABLE IF NOT EXISTS cd_tnote (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, text TEXT, goal TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
+    "CREATE TABLE IF NOT EXISTS cd_seed (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, at INTEGER, PRIMARY KEY (sid, who, day))",
+    "CREATE TABLE IF NOT EXISTS cd_pages (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, book TEXT, pages TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
   ];
   for (const s of q) await env.DB.prepare(s).run();
 }
@@ -25430,14 +25432,94 @@ var CD_LIB0 = [
   ["task", "T", "Pierwsze s\u0142owa w realnej sytuacji", "U\u017Cyj pierwszych s\u0142\xF3w nowym sposobem w prostej, prawdziwej sytuacji.", "g\u0142os"]
 ];
 var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
+var CD_SET0 = [
+  [1, "A", "Napinanie ta\u015Bm\u0105 (Jacobson)", "Napinanie i rozlu\u017Anianie z ta\u015Bm\u0105, d\u0142o\u0144 na udzie (kotwica).", "", 0],
+  [1, "B", "Skan cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "", 1],
+  [1, "C", "Wydychanie samog\u0142osek leniwych \u2014 3 pozycje", "Na siedz\u0105co, na stoj\u0105co i w ruchu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 1],
+  [1, "C", "Nagraj samog\u0142oski i wy\u015Blij w aplikacji", "Nagraj seri\u0119 samog\u0142osek i wy\u015Blij nagranie trenerowi przez aplikacj\u0119.", "", 1],
+  [1, "D", "Samog\u0142oski trzyfazowe z rezonansem", "Faza leniwa \u2192 rezonans \u2192 wyciszenie.", "", 1],
+  [1, "D", "Samog\u0142oski \u2014 kierunkowanie g\u0142osu", "Wydychaj samog\u0142oski do wybranego punktu albo osoby.", "", 1],
+  [2, "E", "Sylaby \u2014 kierunkowanie g\u0142osu", "Wydychaj sylaby do punktu albo osoby, z kotwic\u0105.", "", 1],
+  [2, "G", "System \u22122", "\u0106wiczenia na systemie \u22122 (zaznaczone strza\u0142ki).", "", 1],
+  [2, "H", "Autoprezentacja", "Podziel autoprezentacj\u0119 na sylaby i prze\u0107wicz.", "", 1],
+  [2, "H", "Nagranie tekstu dla znajomych lub rodziny", "Nagraj tekst i wy\u015Blij go znajomym albo rodzinie.", "", 1],
+  [3, "E", "Zlepki dwusylabowe", "Zlepki dwusylabowe z odpowiedni\u0105 intonacj\u0105.", "", 1],
+  [3, "E", "Zlepki dwusylabowe z 3. palcem (1+1)", "Kciuk na pierwszej sylabie, 3. palec na drugiej.", "", 1],
+  [4, "E", "Zlepki trzysylabowe", "Zlepki trzysylabowe z intonacj\u0105.", "", 1],
+  [4, "H", "Zdania z 1, 2 i 3 zlepk\xF3w", "Uk\u0142adaj zdania z jednego, dw\xF3ch i trzech zlepk\xF3w sylabowych.", "", 1],
+  [5, "H", "G\u0142adkie przej\u015Bcia", "G\u0142adkie po\u0142\u0105czenia samog\u0142osek mi\u0119dzy wyrazami.", "", 1],
+  [5, "H", "Symulacje rozm\xF3w w sklepach", "Prze\u0107wicz dialog w sklepie, nagraj go, odegraj te\u017C rol\u0119 sprzedawcy.", "", 1],
+  [6, "H", "Autoprezentacja zlepkowa", "Autoprezentacja podzielona na zlepki, z sylabami akcentowymi.", "", 1]
+];
+async function cdSetList(env) {
+  try {
+    const v = JSON.parse(await appSettingGet(env, "cd_sets") || "null");
+    if (Array.isArray(v) && v.length) return v;
+  } catch (e) {
+  }
+  return CD_SET0;
+}
+__name(cdSetList, "cdSetList");
+async function cdSetInsert(env, sid, w, day, n, by) {
+  const L = (await cdSetList(env)).filter((x) => Number(x[0]) <= n);
+  const have = new Set(((await env.DB.prepare("SELECT name FROM cd_item WHERE sid = ? AND day = ? AND who IN (?, 'pc')").bind(sid, day, w).all()).results || []).map((r) => r.name));
+  const mx = await env.DB.prepare("SELECT MAX(ord) AS m FROM cd_item WHERE sid = ? AND day = ?").bind(sid, day).first();
+  let o = mx && mx.m || 0, added = 0;
+  for (const x of L) {
+    if (have.has(x[2])) continue;
+    await env.DB.prepare("INSERT INTO cd_item (sid, who, day, kind, cat, name, instr, sets, place, media, req, ord, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(sid, w, day, "ex", x[1] || "H", x[2], x[3] || "", Number(x[5]) || null, "set", x[4] || "", 1, ++o, by, Date.now()).run();
+    added++;
+  }
+  return added;
+}
+__name(cdSetInsert, "cdSetInsert");
+async function cdSeed(env, sid, day, c, w) {
+  if (!c || !c.on || c.skey !== "BASIC") return;
+  const r = await env.DB.prepare("INSERT OR IGNORE INTO cd_seed (sid, who, day, at) VALUES (?, ?, ?, ?)").bind(sid, w, day, Date.now()).run();
+  if (!r.meta || !r.meta.changes) return;
+  await cdSetInsert(env, sid, w, day, c.day, "set");
+}
+__name(cdSeed, "cdSeed");
+var CD_BOOKS = { basic: { t: "Ksi\u0105\u017Ceczka Basic", sys: ["BASIC"] }, u1: { t: "Ksi\u0105\u017Ceczka U1 + U1K", sys: ["U1", "U1K"] }, fix: { t: "Ksi\u0105\u017Ceczka FIX + K1", sys: ["FIX"] } };
+var cdBookKey = /* @__PURE__ */ __name((id) => "materialy/ksiazeczki/" + id + ".pdf", "cdBookKey");
+async function cdBooks(env) {
+  const out = [];
+  for (const id of Object.keys(CD_BOOKS)) {
+    let cfg = {};
+    try {
+      cfg = JSON.parse(await appSettingGet(env, "cd_book_" + id) || "{}");
+    } catch (e) {
+    }
+    const h = await env.RECORDINGS.head(cdBookKey(id));
+    out.push({ id, t: CD_BOOKS[id].t, sys: CD_BOOKS[id].sys, has: !!h, size: h ? h.size : 0, at: h ? h.uploaded : null, n: cfg.n || 0, map: cfg.map || {} });
+  }
+  return out;
+}
+__name(cdBooks, "cdBooks");
+var cdPagesOk = /* @__PURE__ */ __name((t) => String(t || "").replace(/\s+/g, "").replace(/[^0-9,\-]/g, "").slice(0, 200), "cdPagesOk");
+var CD_STAGES = { "BASIC-A": "BASIC \xB7 bez g\u0142osu (po zaj\u0119ciach kursant pisze)", "BASIC-B": "BASIC \xB7 d\u017Awi\u0119ki, sylaby, pierwsze s\u0142owa", U1: "U1", U1K: "U1K", FIX: "FIX", FULL1: "FULL 1", FULL2: "FULL 2", FULL3: "FULL 3" };
+function cdSysKey(sys, no) {
+  const x = String(sys || "").toUpperCase().replace(/\s+/g, "");
+  if (!x || x === "?" || /^(BASIC|UTR|PODST|REFRESH)/.test(x) || no === 1) return "BASIC";
+  if (/^FULL\s*3|^FULL3/.test(x)) return "FULL3";
+  if (/^FULL2/.test(x)) return "FULL2";
+  if (/^FULL/.test(x)) return "FULL1";
+  if (/^U1K/.test(x)) return "U1K";
+  if (/^U1/.test(x)) return "U1";
+  if (/^FIX/.test(x)) return "FIX";
+  return x.slice(0, 8);
+}
+__name(cdSysKey, "cdSysKey");
 async function cdCourse(env, sid, day) {
   try {
-    const ci = await courseInfo(env, sid);
-    for (const c of ci.courses || []) {
-      if (c.hidden) continue;
-      const ds = (c.dates || []).filter(Boolean);
+    const ci = await courseInfo(env, sid), CS = (ci.courses || []).filter((c) => !c.hidden && (c.dates || []).filter(Boolean).length).map((c) => ({ c, ds: (c.dates || []).filter(Boolean) })).sort((a, b) => a.ds[0].localeCompare(b.ds[0]));
+    for (let k = 0; k < CS.length; k++) {
+      const { c, ds } = CS[k];
       const i = ds.indexOf(day);
-      if (i >= 0) return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "" };
+      if (i >= 0) {
+        const pv = k > 0 ? CS[k - 1] : null;
+        return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "", skey: cdSysKey(c.m_sys || c.sys, c.no), src: c.dates_src || "", prev: pv ? { dates: pv.ds, sys: pv.c.m_sys || pv.c.sys || "" } : null };
+      }
     }
     let last = null;
     for (const c of ci.courses || []) {
@@ -25459,8 +25541,8 @@ async function cdLoad(env, sid, day, whoList) {
   for (const w of whoList) {
     const E = await env.DB.prepare("SELECT data, at FROM cd_entry WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
     const S = await env.DB.prepare("SELECT stage FROM cd_stage WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
-    const mine = items.filter((x) => x.who === w || x.who === "pc");
-    out[w] = { stage: S ? S.stage : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null };
+    const mine = items.filter((x) => x.who === w || x.who === "pc"), PG = await env.DB.prepare("SELECT book, pages FROM cd_pages WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
+    out[w] = { stage: S ? S.stage : null, pages: PG && PG.pages ? { book: PG.book, pages: PG.pages, title: (CD_BOOKS[PG.book] || {}).t || PG.book } : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null };
     if (w === "p") out.p.partner = items.filter((x) => x.who === "c" && x.partner).map((x) => ({ id: x.id, name: x.name, partner: x.partner, st: (st[x.id] || {}).c || null }));
   }
   return out;
@@ -25472,12 +25554,80 @@ async function cdHash(sid, pin) {
 }
 __name(cdHash, "cdHash");
 function cdDefStage(c) {
-  return !c || !c.on ? "C" : c.day <= 2 ? "A" : "B";
+  if (!c || !c.on) return (c && c.last && cdSysKey(c.last.sys)) === "BASIC" ? "BASIC-B" : c && c.last ? cdSysKey(c.last.sys) : "BASIC-B";
+  return c.skey === "BASIC" ? "BASIC-A" : c.skey;
 }
 __name(cdDefStage, "cdDefStage");
+async function cdStageFor(env, sid, w, day, c) {
+  if (c && c.on && c.dates && c.dates[0]) {
+    const r = await env.DB.prepare("SELECT stage, day FROM cd_stage WHERE sid = ? AND who = ? AND day < ? AND day >= ? ORDER BY day DESC LIMIT 1").bind(sid, w, day, c.dates[0]).first();
+    if (r && CD_STAGES[r.stage]) return r.stage;
+  }
+  return cdDefStage(c);
+}
+__name(cdStageFor, "cdStageFor");
+var CD_QS0 = {
+  day: ["Co ciekawego wydarzy\u0142o si\u0119 dzisiaj?", "Czy wydarzy\u0142o si\u0119 co\u015B mi\u0142ego, z czego si\u0119 cieszysz?", "Co chcia\u0142by\u015B zapami\u0119ta\u0107 z dzisiejszego dnia?", "Czy by\u0142 dzisiaj moment, kt\xF3ry szczeg\xF3lnie zwr\xF3ci\u0142 Twoj\u0105 uwag\u0119?"],
+  prog_adult: ["Co dzisiaj uda\u0142o Ci si\u0119 zrobi\u0107?", "Co by\u0142o \u0142atwiejsze, ni\u017C si\u0119 spodziewa\u0142e\u015B?", "Czy zauwa\u017Cy\u0142e\u015B co\u015B nowego?", "Co pomog\u0142o Ci wykona\u0107 zadanie?", "Czy jest co\u015B, co chcia\u0142by\u015B nast\u0119pnym razem zrobi\u0107 inaczej?", "Kt\xF3re \u0107wiczenie by\u0142o dzisiaj najbardziej przydatne?", "Co chcia\u0142by\u015B utrwali\u0107?"],
+  prog_child: ["Co dzisiaj uda\u0142o Ci si\u0119 zrobi\u0107?", "Co by\u0142o \u0142atwiejsze, ni\u017C my\u015Bla\u0142e\u015B?", "Czy zauwa\u017Cy\u0142e\u015B co\u015B nowego?", "Co by\u0142o w dzisiejszym zadaniu ciekawe?", "Czy chcia\u0142by\u015B nast\u0119pnym razem zrobi\u0107 co\u015B inaczej?"],
+  prog_parent: ["Jak przebiega\u0142y dzisiaj Twoje w\u0142asne \u0107wiczenia?", "Co by\u0142o dla Ciebie najbardziej interesuj\u0105ce?", "Czy co\u015B zauwa\u017Cy\u0142e\u015B podczas wsp\xF3lnych \u0107wicze\u0144?", "Czy zadanie z dzieckiem przebieg\u0142o zgodnie z instrukcj\u0105?", "Czy instrukcja dotycz\u0105ca udzia\u0142u w zadaniu dziecka by\u0142a dla Ciebie jasna?"],
+  "stage_BASIC-A_child": ["Co dzi\u015B napisa\u0142e\u015B zamiast powiedzie\u0107?", "Komu pokaza\u0142e\u015B dzi\u015B kartk\u0119?", "Czy ta osoba zrozumia\u0142a, co chcia\u0142e\u015B przekaza\u0107?", "Komu przekaza\u0142e\u015B wiadomo\u015B\u0107 i jak zareagowa\u0142a ta osoba?", "Czy chcia\u0142by\u015B nast\u0119pnym razem napisa\u0107 co\u015B innego?"],
+  "stage_BASIC-A_adult": ["Co dzi\u015B napisa\u0142e\u015B zamiast powiedzie\u0107?", "W jakiej sytuacji u\u017Cy\u0142e\u015B dzi\u015B kartki albo gestu?", "Jak zareagowa\u0142a osoba, kt\xF3rej przekaza\u0142e\u015B wiadomo\u015B\u0107?", "Co zauwa\u017Cy\u0142e\u015B, komunikuj\u0105c si\u0119 bez g\u0142osu?"],
+  "stage_BASIC-B_child": ["Co uda\u0142o Ci si\u0119 zauwa\u017Cy\u0107 podczas pracy z samog\u0142oskami?", "Co Ci\u0119 dzi\u015B ucieszy\u0142o?", "Jak przebieg\u0142a sytuacja, w kt\xF3rej u\u017Cy\u0142e\u015B nowego sposobu m\xF3wienia?"],
+  "stage_BASIC-B_adult": ["Co zauwa\u017Cy\u0142e\u015B podczas pracy z samog\u0142oskami lub sylabami?", "Jak przebieg\u0142a sytuacja, w kt\xF3rej u\u017Cy\u0142e\u015B nowego sposobu m\xF3wienia?", "Czy pojawi\u0142a si\u0119 sytuacja, kt\xF3r\u0105 chcesz przeanalizowa\u0107?"],
+  stage_adult: ["W jakiej sytuacji z \u017Cycia u\u017Cy\u0142e\u015B dzi\u015B nowej mowy?", "Co z tego systemu chcia\u0142by\u015B utrwali\u0107?", "Czy pojawi\u0142a si\u0119 sytuacja, kt\xF3r\u0105 chcesz przeanalizowa\u0107 z trenerem?"],
+  stage_child: ["Gdzie dzisiaj m\xF3wi\u0142e\u015B nowym sposobem?", "Co by\u0142o dzi\u015B dla Ciebie ciekawe w \u0107wiczeniach?", "Czy jest co\u015B, co chcesz prze\u0107wiczy\u0107 ponownie z trenerem?"],
+  mind: ["O czym my\u015Bla\u0142e\u015B przed dzisiejszym zadaniem?", "Czy co\u015B Ci\u0119 zaciekawi\u0142o?", "Czy pojawi\u0142o si\u0119 jakie\u015B pytanie?", "Czy jest co\u015B, co chcia\u0142by\u015B lepiej zrozumie\u0107?", "Czy masz jakie\u015B w\u0105tpliwo\u015Bci przed kolejn\u0105 pr\xF3b\u0105?"],
+  mind_parent: ["Czy pojawi\u0142o si\u0119 co\u015B, co chcia\u0142by\u015B om\xF3wi\u0107 z trenerem?", "Czy potrzebujesz wskaz\xF3wek dotycz\u0105cych swojej w\u0142asnej pracy?", "Czy co\u015B Ci\u0119 dzisiaj zaciekawi\u0142o?"],
+  brk: ["Czy uda\u0142o Ci si\u0119 wykona\u0107 kt\xF3re\u015B z zaleconych \u0107wicze\u0144?", "Co uda\u0142o si\u0119 utrzyma\u0107 z dotychczasowej pracy?", "Co utrudnia\u0142o \u0107wiczenie?", "Czy pojawi\u0142a si\u0119 nowa sytuacja komunikacyjna?", "Co warto om\xF3wi\u0107 na kolejnym spotkaniu?"],
+  ret: ["Co zmieni\u0142o si\u0119 od ostatniego pobytu?", "Co uda\u0142o si\u0119 utrzyma\u0107?", "Co sta\u0142o si\u0119 \u0142atwiejsze?", "Co nadal wymaga pracy?", "Jakie nowe sytuacje komunikacyjne si\u0119 pojawi\u0142y?", "Nad czym chcesz teraz pracowa\u0107?"],
+  end: ["Co chcesz zabra\u0107 ze sob\u0105 z tego pobytu?", "Nad czym chcesz pracowa\u0107 do kolejnego spotkania?", "Co by\u0142o dla Ciebie najwa\u017Cniejsze na tym kursie?"],
+  smart_rec_drop: "W ostatnim czasie pojawi\u0142o si\u0119 mniej nagra\u0144 ni\u017C wcze\u015Bniej. Czy co\u015B zmieni\u0142o si\u0119 w Twojej codziennej pracy? A mo\u017Ce korzystasz teraz z innych form \u0107wicze\u0144?",
+  smart_rec_none: "Czy w ostatnim czasie znalaz\u0142e\u015B chwil\u0119 na \u0107wiczenia? Je\u015Bli tak \u2014 w jakiej formie?",
+  smart_calls: "Czy w ostatnich tygodniach pojawi\u0142y si\u0119 rozmowy telefoniczne, z kt\xF3rych jeste\u015B zadowolony?"
+};
+async function cdQs(env) {
+  let o = {};
+  try {
+    o = JSON.parse(await appSettingGet(env, "cd_questions") || "{}");
+  } catch (e) {
+  }
+  const q = Object.assign({}, CD_QS0, o);
+  Object.keys(q).forEach((k) => {
+    if (Array.isArray(q[k])) q[k] = q[k].map((x) => x === "Czy kt\xF3ra\u015B sylaba by\u0142a dla Ciebie szczeg\xF3lnie interesuj\u0105ca?" ? "Co Ci\u0119 dzi\u015B ucieszy\u0142o?" : x);
+  });
+  return q;
+}
+__name(cdQs, "cdQs");
+async function cdActivity(env, sid, day) {
+  const out = { rec14: null, recPrev14: null, calls14: null };
+  const d0 = /* @__PURE__ */ new Date(day + "T12:00:00Z"), iso = /* @__PURE__ */ __name((n) => new Date(d0.getTime() - n * 864e5).toISOString().slice(0, 10), "iso");
+  try {
+    const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+    await pg.connect();
+    try {
+      const r = (await pg.query("SELECT COUNT(*) FILTER (WHERE created_at::date > $2::date)::int AS a, COUNT(*) FILTER (WHERE created_at::date <= $2::date)::int AS b FROM records WHERE user_id::text = $1 AND deleted_at IS NULL AND created_at::date > $3::date AND created_at::date <= $4::date", [sid, iso(14), iso(28), day])).rows[0];
+      out.rec14 = r.a;
+      out.recPrev14 = r.b;
+    } finally {
+      try {
+        await pg.end();
+      } catch (e) {
+      }
+    }
+  } catch (e) {
+  }
+  try {
+    const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM contact_calls WHERE caller_id = ? AND rec_date > ? AND rec_date <= ?").bind(sid, iso(14), day).first();
+    out.calls14 = c ? c.n : null;
+  } catch (e) {
+  }
+  return out;
+}
+__name(cdActivity, "cdActivity");
 async function handleCd(request, env, url) {
   await cdTables(env);
-  const now = Math.floor(Date.now() / 1e3), P = url.pathname, body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+  const now = Math.floor(Date.now() / 1e3), P = url.pathname, isUp = P === "/cd/admin/book/upload", body = request.method === "POST" && !isUp ? await request.json().catch(() => ({})) : {};
   const gp = /* @__PURE__ */ __name((k) => url.searchParams.get(k) || body[k] || "", "gp");
   const today = new Date(Date.now() + 36e5).toISOString().slice(0, 10);
   const day = cdIsDay(gp("date")) ? gp("date") : today;
@@ -25490,8 +25640,10 @@ async function handleCd(request, env, url) {
     const hasChild = !!(person && person.child_name);
     const whoOk = /* @__PURE__ */ __name((w) => w === "p" || w === "c" && hasChild, "whoOk");
     if (P === "/cd/me" && request.method === "GET") {
-      const only = gp("who") === "c" && hasChild ? ["c"] : hasChild ? ["p", "c"] : ["p"], course = await cdCourse(env, sid2, day), D = await cdLoad(env, sid2, day, only);
-      for (const w of only) if (!D[w].stage) D[w].stage = cdDefStage(course);
+      const only = gp("who") === "c" && hasChild ? ["c"] : hasChild ? ["p", "c"] : ["p"], course = await cdCourse(env, sid2, day);
+      await cdSeed(env, sid2, day, course, hasChild ? "c" : "p");
+      const D = await cdLoad(env, sid2, day, only);
+      for (const w of only) if (!D[w].stage || !CD_STAGES[D[w].stage]) D[w].stage = await cdStageFor(env, sid2, w, day, course);
       if (only.length === 1 && only[0] === "c") delete D.p;
       let name = "";
       try {
@@ -25511,7 +25663,8 @@ async function handleCd(request, env, url) {
         }
       } catch (e) {
       }
-      return json({ ok: true, day, today, name, birth: D._birth || null, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: { p: D.p, c: D.c } });
+      const qs = await cdQs(env), act = course.on ? null : await cdActivity(env, sid2, day);
+      return json({ ok: true, day, today, name, birth: D._birth || null, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: { p: D.p, c: D.c }, qs, stages: CD_STAGES, mode: course.on ? course.day === 1 && course.prev ? "return" : course.day === course.of && course.of > 1 ? "end" : "course" : "break", act });
     }
     if (P === "/cd/status" && request.method === "POST") {
       const w = String(body.who || "p");
@@ -25542,6 +25695,15 @@ async function handleCd(request, env, url) {
       }
       return json({ ok: !!(person && person.pin_hash && await cdHash(sid2, pin) === person.pin_hash) });
     }
+    if (P === "/cd/book" && request.method === "GET") {
+      const id = gp("id");
+      if (!CD_BOOKS[id]) return json({ error: "Nie ma takiej ksi\u0105\u017Ceczki" }, 404);
+      const any = await env.DB.prepare("SELECT 1 AS x FROM cd_pages WHERE sid = ? AND book = ? LIMIT 1").bind(sid2, id).first();
+      if (!any) return json({ error: "Trener nie przypisa\u0142 stron z tej ksi\u0105\u017Ceczki" }, 403);
+      const o = await env.RECORDINGS.get(cdBookKey(id));
+      if (!o) return json({ error: "Ksi\u0105\u017Ceczka nie jest jeszcze wgrana" }, 404);
+      return new Response(o.body, { headers: { "Content-Type": "application/pdf", "Cache-Control": "private, max-age=600", "Access-Control-Allow-Origin": "*" } });
+    }
     if (P === "/cd/history" && request.method === "GET") {
       const w = gp("who") === "c" && hasChild ? "c" : "p";
       const a = ((await env.DB.prepare("SELECT DISTINCT day FROM cd_item WHERE sid = ? AND (who = ? OR who = 'pc') UNION SELECT day FROM cd_entry WHERE sid = ? AND who = ? ORDER BY day DESC LIMIT 120").bind(sid2, w, sid2, w).all()).results || []).map((r) => r.day);
@@ -25569,13 +25731,15 @@ async function handleCd(request, env, url) {
   if (!sid) return json({ error: "Brak kursanta" }, 400);
   if (P === "/cd/admin" && request.method === "GET") {
     const person = await env.DB.prepare("SELECT child_name, child_birth, pin_hash FROM cd_person WHERE sid = ?").bind(sid).first(), hasChild = !!(person && person.child_name);
-    const course = await cdCourse(env, sid, day), W = hasChild ? ["p", "c"] : ["p"], D = await cdLoad(env, sid, day, W);
+    const course = await cdCourse(env, sid, day), W = hasChild ? ["p", "c"] : ["p"];
+    await cdSeed(env, sid, day, course, hasChild ? "c" : "p");
+    const D = await cdLoad(env, sid, day, W);
     for (const w of W) {
-      if (!D[w].stage) D[w].stage = cdDefStage(course);
+      if (!D[w].stage || !CD_STAGES[D[w].stage]) D[w].stage = await cdStageFor(env, sid, w, day, course);
       const t = await env.DB.prepare("SELECT text, goal, by_email, at FROM cd_tnote WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
       D[w].tnote = t || null;
     }
-    return json({ ok: true, day, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: D });
+    return json({ ok: true, day, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: D, stages: CD_STAGES });
   }
   if (P === "/cd/admin/item" && request.method === "POST") {
     if (body.del) {
@@ -25606,8 +25770,8 @@ async function handleCd(request, env, url) {
     return json({ ok: true, copied: n });
   }
   if (P === "/cd/admin/stage" && request.method === "POST") {
-    const w = body.who === "c" ? "c" : "p", s = ["A", "B", "C"].includes(body.stage) ? body.stage : null;
-    if (!s) return json({ error: "Etap A, B albo C" }, 400);
+    const w = body.who === "c" ? "c" : "p", s = CD_STAGES[body.stage] ? body.stage : null;
+    if (!s) return json({ error: "Wybierz etap (system)" }, 400);
     await env.DB.prepare("INSERT INTO cd_stage (sid, who, day, stage) VALUES (?, ?, ?, ?) ON CONFLICT(sid, who, day) DO UPDATE SET stage = excluded.stage").bind(sid, w, day, s).run();
     return json({ ok: true });
   }
@@ -25621,6 +25785,153 @@ async function handleCd(request, env, url) {
     const w = body.who === "c" ? "c" : "p";
     await env.DB.prepare("INSERT INTO cd_tnote (sid, who, day, text, goal, by_email, at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(sid, who, day) DO UPDATE SET text = excluded.text, goal = excluded.goal, by_email = excluded.by_email, at = excluded.at").bind(sid, w, day, String(body.text || "").slice(0, 4e3), String(body.goal || "").slice(0, 1e3), who.email, now).run();
     return json({ ok: true });
+  }
+  if (P === "/cd/admin/summary" && request.method === "GET") {
+    const ci = await courseInfo(env, sid), CS = (ci.courses || []).filter((c) => !c.hidden && (c.dates || []).filter(Boolean).length).map((c) => ({ sys: c.m_sys || c.sys || "", ds: (c.dates || []).filter(Boolean), src: c.dates_src || "" })).sort((a, b) => a.ds[0].localeCompare(b.ds[0]));
+    const items = (await env.DB.prepare("SELECT id, who, day, kind, name FROM cd_item WHERE sid = ? ORDER BY day").bind(sid).all()).results || [], ids = items.map((x) => x.id), ST = {};
+    for (let i = 0; i < ids.length; i += 80) {
+      const part = ids.slice(i, i + 80);
+      for (const r of (await env.DB.prepare("SELECT * FROM cd_status WHERE item_id IN (" + part.map(() => "?").join(",") + ")").bind(...part).all()).results || []) (ST[r.item_id] = ST[r.item_id] || {})[r.who] = r;
+    }
+    const ents = ((await env.DB.prepare("SELECT who, day, data FROM cd_entry WHERE sid = ? ORDER BY day").bind(sid).all()).results || []).map((r) => ({ who: r.who, day: r.day, d: JSON.parse(r.data || "{}") }));
+    const tn = (await env.DB.prepare("SELECT who, day, text, goal, by_email FROM cd_tnote WHERE sid = ? ORDER BY day").bind(sid).all()).results || [];
+    let RC = {};
+    try {
+      const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+      await pg.connect();
+      try {
+        (await pg.query("SELECT created_at::date::text AS d, COUNT(*)::int AS n FROM records WHERE user_id::text = $1 AND deleted_at IS NULL GROUP BY 1", [sid])).rows.forEach((r) => {
+          RC[r.d] = r.n;
+        });
+      } finally {
+        try {
+          await pg.end();
+        } catch (e) {
+        }
+      }
+    } catch (e) {
+    }
+    let CC = {};
+    try {
+      ((await env.DB.prepare("SELECT rec_date AS d, COUNT(*) AS n FROM contact_calls WHERE caller_id = ? GROUP BY rec_date").bind(sid).all()).results || []).forEach((r) => {
+        CC[String(r.d).slice(0, 10)] = r.n;
+      });
+    } catch (e) {
+    }
+    const inR = /* @__PURE__ */ __name((d, a, b) => d >= a && d <= b, "inR"), sumR = /* @__PURE__ */ __name((M, a, b) => Object.keys(M).reduce((t, d) => t + (inR(d, a, b) ? M[d] : 0), 0), "sumR");
+    const per = /* @__PURE__ */ __name((a, b, kind, label, sys) => {
+      const out = { kind, label, sys, from: a, to: b, people: {} };
+      for (const w of ["p", "c"]) {
+        const IT = items.filter((x) => (x.who === w || x.who === "pc") && inR(x.day, a, b)), cnt = {};
+        IT.forEach((x) => {
+          const s0 = ((ST[x.id] || {})[w] || {}).status || "brak";
+          cnt[s0] = (cnt[s0] || 0) + 1;
+        });
+        const E = ents.filter((e) => e.who === w && inR(e.day, a, b)), topics = E.map((e) => e.d.topic).filter(Boolean), why = {};
+        E.forEach((e) => (e.d.why || []).forEach((t) => {
+          why[t] = (why[t] || 0) + 1;
+        }));
+        const qa = [];
+        E.forEach((e) => ["ret", "brk", "end"].forEach((k) => {
+          const v = e.d[k];
+          if (v && typeof v === "object") Object.keys(v).forEach((q) => {
+            if (v[q]) qa.push({ day: e.day, k, q, a: v[q] });
+          });
+        }));
+        const notes = IT.map((x) => {
+          const r = (ST[x.id] || {})[w];
+          return r && r.note ? { day: x.day, name: x.name, st: r.status, note: r.note } : null;
+        }).filter(Boolean);
+        if (IT.length || E.length) out.people[w] = { planned: IT.length, st: cnt, entries: E.length, topics, why, qa, notes, tnotes: tn.filter((t) => t.who === w && inR(t.day, a, b)) };
+      }
+      out.rec = sumR(RC, a, b);
+      out.calls = sumR(CC, a, b);
+      return out;
+    }, "per");
+    const periods = [];
+    CS.forEach((c, i) => {
+      periods.push(per(c.ds[0], c.ds[c.ds.length - 1], "stay", "Pobyt " + (i + 1), c.sys));
+      const nx = CS[i + 1];
+      const bA = new Date((/* @__PURE__ */ new Date(c.ds[c.ds.length - 1] + "T12:00:00Z")).getTime() + 864e5).toISOString().slice(0, 10), bB = nx ? new Date((/* @__PURE__ */ new Date(nx.ds[0] + "T12:00:00Z")).getTime() - 864e5).toISOString().slice(0, 10) : day;
+      if (bA <= bB) periods.push(per(bA, bB, "break", nx ? "Przerwa przed pobytem " + (i + 2) : "Po ostatnim pobycie", ""));
+    });
+    const rep2 = {};
+    items.forEach((x) => ["p", "c"].forEach((w) => {
+      const r = (ST[x.id] || {})[w];
+      if (r && ["help", "talk", "stop"].includes(r.status)) {
+        const k = w + "|" + x.name;
+        (rep2[k] = rep2[k] || { who: w, name: x.name, days: [] }).days.push(x.day);
+      }
+    }));
+    const hints = Object.values(rep2).filter((x) => x.days.length >= 2);
+    return json({ ok: true, periods: periods.reverse(), hints, stays: CS.length });
+  }
+  if (P === "/cd/admin/books" && request.method === "GET") return json({ ok: true, books: await cdBooks(env), admin: !!who.admin });
+  if (P === "/cd/admin/book/file" && request.method === "GET") {
+    const id = gp("id");
+    if (!CD_BOOKS[id]) return json({ error: "Nie ma takiej ksi\u0105\u017Ceczki" }, 404);
+    const o = await env.RECORDINGS.get(cdBookKey(id));
+    if (!o) return json({ error: "Ksi\u0105\u017Ceczka nie jest jeszcze wgrana" }, 404);
+    return new Response(o.body, { headers: { "Content-Type": "application/pdf", "Cache-Control": "private, max-age=600", "Access-Control-Allow-Origin": "*" } });
+  }
+  if (P === "/cd/admin/book/upload" && request.method === "POST") {
+    if (!who.admin) return json({ error: "Ksi\u0105\u017Ceczki wgrywa administrator" }, 403);
+    const id = url.searchParams.get("id");
+    if (!CD_BOOKS[id]) return json({ error: "Nie ma takiej ksi\u0105\u017Ceczki" }, 404);
+    const buf = await request.arrayBuffer();
+    if (!buf.byteLength || buf.byteLength > 40 * 1024 * 1024) return json({ error: "Plik pusty albo za du\u017Cy (maks. 40 MB)" }, 400);
+    await env.RECORDINGS.put(cdBookKey(id), buf, { httpMetadata: { contentType: "application/pdf" }, customMetadata: { title: CD_BOOKS[id].t, cat: "ksiazeczki", lang: "pl", order: "1", by: who.email } });
+    return json({ ok: true });
+  }
+  if (P === "/cd/admin/book/map" && request.method === "POST") {
+    if (!who.admin) return json({ error: "Podzia\u0142 na dni ustala administrator" }, 403);
+    const id = body.id;
+    if (!CD_BOOKS[id]) return json({ error: "Nie ma takiej ksi\u0105\u017Ceczki" }, 404);
+    const map = {};
+    Object.keys(body.map || {}).forEach((d) => {
+      const v = cdPagesOk(body.map[d]);
+      if (/^\d{1,2}$/.test(d) && v) map[d] = v;
+    });
+    await appSettingSet(env, "cd_book_" + id, JSON.stringify({ n: Math.max(0, Math.min(500, Number(body.n) || 0)), map }));
+    return json({ ok: true, books: await cdBooks(env) });
+  }
+  if (P === "/cd/admin/pages" && request.method === "POST") {
+    const w = body.who === "c" ? "c" : "p", pg = cdPagesOk(body.pages), bk = CD_BOOKS[body.book] ? body.book : null;
+    if (!pg || !bk) {
+      await env.DB.prepare("DELETE FROM cd_pages WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).run();
+      return json({ ok: true, pages: null });
+    }
+    await env.DB.prepare("INSERT INTO cd_pages (sid, who, day, book, pages, by_email, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sid, who, day) DO UPDATE SET book = excluded.book, pages = excluded.pages, by_email = excluded.by_email, at = excluded.at").bind(sid, w, day, bk, pg, who.email || "", Date.now()).run();
+    return json({ ok: true, pages: { book: bk, pages: pg, title: CD_BOOKS[bk].t } });
+  }
+  if (P === "/cd/admin/set" && request.method === "POST") {
+    const w = body.who === "c" ? "c" : "p", n = Math.max(1, Math.min(30, Number(body.n) || 1));
+    return json({ ok: true, added: await cdSetInsert(env, sid, w, day, n, who.email || "set") });
+  }
+  if (P === "/cd/admin/sets") {
+    if (request.method === "POST") {
+      if (!who.admin) return json({ error: "Set zmienia administrator" }, 403);
+      const L = (Array.isArray(body.set) ? body.set : []).map((x) => [Math.max(1, Math.min(30, Number(x[0]) || 1)), String(x[1] || "H").slice(0, 2), String(x[2] || "").trim().slice(0, 160), String(x[3] || "").slice(0, 600), String(x[4] || "").trim().slice(0, 400), Math.max(0, Math.min(20, Number(x[5]) || 0))]).filter((x) => x[2]).slice(0, 80);
+      await appSettingSet(env, "cd_sets", L.length ? JSON.stringify(L) : "");
+    }
+    return json({ ok: true, set: await cdSetList(env), defaults: CD_SET0 });
+  }
+  if (P === "/cd/admin/qs") {
+    if (request.method === "POST") {
+      if (!who.admin) return json({ error: "Pytania zmienia administrator" }, 403);
+      const o = body.qs && typeof body.qs === "object" ? body.qs : {};
+      const clean = {};
+      Object.keys(CD_QS0).forEach((k) => {
+        if (o[k] === void 0) return;
+        if (Array.isArray(CD_QS0[k])) clean[k] = (Array.isArray(o[k]) ? o[k] : []).map((x) => String(x).trim().slice(0, 300)).filter(Boolean).slice(0, 30);
+        else clean[k] = String(o[k]).slice(0, 500);
+      });
+      Object.keys(clean).forEach((k) => {
+        if (Array.isArray(clean[k]) ? !clean[k].length : !clean[k]) delete clean[k];
+      });
+      await appSettingSet(env, "cd_questions", JSON.stringify(clean));
+    }
+    return json({ ok: true, qs: await cdQs(env), defaults: CD_QS0 });
   }
   if (P === "/cd/admin/days" && request.method === "GET") {
     const a = (await env.DB.prepare("SELECT day, COUNT(*) AS n FROM cd_item WHERE sid = ? GROUP BY day ORDER BY day DESC LIMIT 120").bind(sid).all()).results || [], b = (await env.DB.prepare("SELECT day, who FROM cd_entry WHERE sid = ? ORDER BY day DESC LIMIT 200").bind(sid).all()).results || [];
