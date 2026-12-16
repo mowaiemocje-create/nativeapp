@@ -23,6 +23,7 @@ public final class HarmoGoal {
         String token = p.getString("ns_token", null);
         if (token == null || busy || System.currentTimeMillis() - p.getLong("goal_at", 0L) < 30 * 60 * 1000L) { if (done != null) done.run(); return; }
         busy = true;
+        final boolean fresh = p.getLong("goal_at", 0L) == 0L; // po wysłaniu nagrania — serwer liczy od razu
         String email = p.getString("ns_email", "");
         String today = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new java.util.Date());
         NsClient.request("GET", "/visit_dates?page=1&page_size=5&sort_by=date&sort_order=asc&date_from=" + today, token, email, null, null, r1 -> {
@@ -92,7 +93,7 @@ public final class HarmoGoal {
             if (start == null) start = visit.optString("created_at", "1970-01-01");
             String from = start.length() >= 10 ? start.substring(0, 10) : start;
             String to = vDate.length() >= 10 ? vDate.substring(0, 10) : vDate;
-            String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new&date_from=" + from + "&date_to=" + to;
+            String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new&date_from=" + from + "&date_to=" + to + (fresh ? "&fresh=1" : "");
             NsClient.backend("GET", q, null, rs -> {
                 try {
                     JSONObject by = null;

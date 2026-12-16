@@ -792,11 +792,13 @@ public class StatsPage {
         c.getSharedPreferences("app_settings", android.content.Context.MODE_PRIVATE).edit().putLong("harmo_cache_at", 0L).apply();
     }
 
+    private boolean harmoFresh = false;
     private void loadHarmonogram(LinearLayout card) { loadHarmonogram(card, false); }
 
     private void loadHarmonogram(LinearLayout card, boolean force) {
         android.content.SharedPreferences sp = a.getSharedPreferences("app_settings", android.content.Context.MODE_PRIVATE);
         String cached = sp.getString("harmo_cache", null);
+        harmoFresh = force || sp.getLong("harmo_cache_at", 0L) == 0L; // po nowym nagraniu / ⟳ — serwer liczy od razu
         boolean shown = false;
         if (cached != null) {
             try {
@@ -879,7 +881,7 @@ public class StatsPage {
             String from = start.length() >= 10 ? start.substring(0, 10) : start;
             String to = vDate.length() >= 10 ? vDate.substring(0, 10) : vDate;
             String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(host.token()) + "&ns_email=" + NsClient.enc(host.email())
-                    + "&ns_server=new&date_from=" + from + "&date_to=" + to;
+                    + "&ns_server=new&date_from=" + from + "&date_to=" + to + (harmoFresh ? "&fresh=1" : "");
             NsClient.backend("GET", q, null, rs -> {
                 if (!host.isCurrent()) return;
                 JSONObject by = null;

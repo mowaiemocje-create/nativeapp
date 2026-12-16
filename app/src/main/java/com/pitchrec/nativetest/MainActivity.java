@@ -942,7 +942,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         HarmoGoal.invalidate(this);
         refreshGoal();
         String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(nsToken()) + "&ns_email=" + NsClient.enc(nsEmail())
-                + "&ns_server=new&date_from=1970-01-01&date_to=2999-12-31";
+                + "&ns_server=new&date_from=1970-01-01&date_to=2999-12-31&fresh=1";
         NsClient.backend("GET", q, null, r -> {
             try {
                 org.json.JSONObject dj = new org.json.JSONObject(r.body);
