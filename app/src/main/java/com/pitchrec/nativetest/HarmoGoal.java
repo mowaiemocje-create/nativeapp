@@ -48,6 +48,43 @@ public final class HarmoGoal {
 
     // Harmonogram: ta sama kategoria dodana kilka razy -> jedna pozycja (suma wymaganych).
     // Inaczej kategoria pokazuje sie dwukrotnie, a postep liczy sie podwojnie.
+    // 📅 Liczby harmonogramu NAJPIERW z /harmonogram/mine — policzone dokładnie jak w panelu trenera (okres od dnia
+    // poprzedniej wizyty do dnia przed terminem, dogrywka, doliczenia trenera, system mowy). Odpowiedź przerabiamy na
+    // ten sam kształt co /harmonogram-stats ({ok, byCategory}); gdy się nie uda — stara droga (harmonogram-stats + zapas z NS).
+    public static void statsFor(String token, String email, String visitId, String fallbackQuery, NsClient.Callback cb) {
+        String q = "/harmonogram/mine?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new";
+        NsClient.backend("GET", q, null, r -> {
+            JSONObject by = null;
+            try {
+                if (r.ok && r.body != null) {
+                    JSONArray st = new JSONObject(r.body).optJSONArray("stats");
+                    for (int i = 0; st != null && i < st.length(); i++) {
+                        JSONObject p = st.optJSONObject(i);
+                        if (p == null || !visitId.equals(p.optString("visit_id", ""))) continue;
+                        by = new JSONObject();
+                        JSONArray cats = p.optJSONArray("recorded_records_categories");
+                        for (int j = 0; cats != null && j < cats.length(); j++) {
+                            JSONObject c = cats.optJSONObject(j);
+                            if (c == null || c.optString("category_id", "").isEmpty()) continue;
+                            int all = c.optInt("all_records", 0), ok = c.optInt("correct_records", 0);
+                            by.put(c.optString("category_id"), new JSONObject().put("category_name", c.optString("category_name", ""))
+                                    .put("sent", all).put("correct", ok).put("reviewed", ok));
+                        }
+                        break;
+                    }
+                }
+            } catch (Exception e) { by = null; }
+            if (by != null) {
+                NsClient.Result res = new NsClient.Result();
+                res.ok = true; res.status = 200;
+                try { res.body = new JSONObject().put("ok", true).put("panel", true).put("byCategory", by).toString(); } catch (Exception e) { res.body = "{}"; }
+                cb.done(res);
+                return;
+            }
+            NsClient.backend("GET", fallbackQuery, null, cb);
+        });
+    }
+
     public static JSONArray mergeReqs(JSONArray reqs) {
         JSONArray out = new JSONArray();
         if (reqs == null) return out;
@@ -97,7 +134,7 @@ public final class HarmoGoal {
             String from = start.length() >= 10 ? start.substring(0, 10) : start;
             String to = vDate.length() >= 10 ? vDate.substring(0, 10) : vDate;
             String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new&date_from=" + from + "&date_to=" + to + (freshNext ? "&fresh=1" : "");
-            NsClient.backend("GET", q, null, rs -> {
+            statsFor(token, email, vId, q, rs -> {
                 try {
                     JSONObject by = null;
                     JSONObject dj = new JSONObject(rs.body);

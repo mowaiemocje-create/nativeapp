@@ -884,7 +884,7 @@ public class StatsPage {
             String to = vDate.length() >= 10 ? vDate.substring(0, 10) : vDate;
             String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(host.token()) + "&ns_email=" + NsClient.enc(host.email())
                     + "&ns_server=new&date_from=" + from + "&date_to=" + to + (harmoFresh ? "&fresh=1" : "");
-            NsClient.backend("GET", q, null, rs -> {
+            HarmoGoal.statsFor(host.token(), host.email(), vId, q, rs -> {
                 if (!host.isCurrent()) return;
                 JSONObject by = null;
                 try { JSONObject dj = new JSONObject(rs.body); if (dj.optBoolean("ok", false)) by = dj.optJSONObject("byCategory"); } catch (Exception e) { }
