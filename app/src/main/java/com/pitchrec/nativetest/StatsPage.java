@@ -826,10 +826,10 @@ public class StatsPage {
 
     private void fetchHarmonogram(LinearLayout card, TextView loading) {
         String today = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new java.util.Date());
-        NsClient.request("GET", "/visit_dates?page=1&page_size=5&sort_by=date&sort_order=asc&date_from=" + today, host.token(), host.email(), null, null, r1 -> {
+        NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=asc&date_from=" + today, host.token(), host.email(), null, null, r1 -> {
             JSONObject next = firstWithReqs(r1);
             if (next != null) { loadPrev(card, next); return; }
-            NsClient.request("GET", "/visit_dates?page=1&page_size=5&sort_by=date&sort_order=desc", host.token(), host.email(), null, null, r2 -> {
+            NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=desc", host.token(), host.email(), null, null, r2 -> {
                 JSONObject last = firstWithReqs(r2);
                 if (last == null) {
                     if (loading != null) loading.setText(r1.ok ? L.t("Brak harmonogramu — trener nie ustalił jeszcze wymagań.") : L.t("Nie udało się wczytać harmonogramu."));
@@ -866,7 +866,7 @@ public class StatsPage {
     private void loadPrev(LinearLayout card, JSONObject visit) {
         String vDate = visit.optString("date", "");
         String vId = visit.optString("id", "");
-        NsClient.request("GET", "/visit_dates?page=1&page_size=10&sort_by=date&sort_order=desc", host.token(), host.email(), null, null, r -> {
+        NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=desc", host.token(), host.email(), null, null, r -> {
             String start = null;
             JSONArray arr = coll(r);
             if (arr != null) {

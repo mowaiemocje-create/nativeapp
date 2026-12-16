@@ -18,18 +18,19 @@ public final class HarmoGoal {
 
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("app_settings", Context.MODE_PRIVATE); }
 
+    private static boolean freshNext = false;
     public static void refresh(Context c, Runnable done) {
         SharedPreferences p = prefs(c);
         String token = p.getString("ns_token", null);
         if (token == null || busy || System.currentTimeMillis() - p.getLong("goal_at", 0L) < 30 * 60 * 1000L) { if (done != null) done.run(); return; }
         busy = true;
-        final boolean fresh = p.getLong("goal_at", 0L) == 0L; // po wysłaniu nagrania — serwer liczy od razu
+        freshNext = p.getLong("goal_at", 0L) == 0L; // po wysłaniu nagrania — serwer liczy od razu
         String email = p.getString("ns_email", "");
         String today = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new java.util.Date());
-        NsClient.request("GET", "/visit_dates?page=1&page_size=5&sort_by=date&sort_order=asc&date_from=" + today, token, email, null, null, r1 -> {
+        NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=asc&date_from=" + today, token, email, null, null, r1 -> {
             JSONObject v = firstWithReqs(r1);
             if (v != null) { withVisit(c, token, email, v, done); return; }
-            NsClient.request("GET", "/visit_dates?page=1&page_size=5&sort_by=date&sort_order=desc", token, email, null, null, r2 -> {
+            NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=desc", token, email, null, null, r2 -> {
                 JSONObject last = firstWithReqs(r2);
                 if (last == null) { if (r2.ok) save(c, false, 0, 0, 0, "", false, ""); busy = false; if (done != null) done.run(); return; }
                 withVisit(c, token, email, last, done);
@@ -81,7 +82,7 @@ public final class HarmoGoal {
 
     private static void withVisit(Context c, String token, String email, JSONObject visit, Runnable done) {
         String vDate = visit.optString("date", ""), vId = visit.optString("id", "");
-        NsClient.request("GET", "/visit_dates?page=1&page_size=10&sort_by=date&sort_order=desc", token, email, null, null, r -> {
+        NsClient.request("GET", "/visit_dates?page=1&page_size=50&sort_by=date&sort_order=desc", token, email, null, null, r -> {
             String start = null;
             JSONArray arr = coll(r);
             for (int i = 0; arr != null && i < arr.length(); i++) {
@@ -93,7 +94,7 @@ public final class HarmoGoal {
             if (start == null) start = visit.optString("created_at", "1970-01-01");
             String from = start.length() >= 10 ? start.substring(0, 10) : start;
             String to = vDate.length() >= 10 ? vDate.substring(0, 10) : vDate;
-            String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new&date_from=" + from + "&date_to=" + to + (fresh ? "&fresh=1" : "");
+            String q = "/harmonogram-stats/from-ns?ns_token=" + NsClient.enc(token) + "&ns_email=" + NsClient.enc(email) + "&ns_server=new&date_from=" + from + "&date_to=" + to + (freshNext ? "&fresh=1" : "");
             NsClient.backend("GET", q, null, rs -> {
                 try {
                     JSONObject by = null;
