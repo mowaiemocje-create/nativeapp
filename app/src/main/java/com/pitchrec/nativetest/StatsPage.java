@@ -888,6 +888,15 @@ public class StatsPage {
                 if (!host.isCurrent()) return;
                 JSONObject by = null;
                 try { JSONObject dj = new JSONObject(rs.body); if (dj.optBoolean("ok", false)) by = dj.optJSONObject("byCategory"); } catch (Exception e) { }
+                if (by == null && card.findViewWithTag("harmo_refresh") == null) {
+                    // pierwsze wczytanie bez liczb z serwera — pokazujemy błąd zamiast samych zer
+                    card.removeAllViews();
+                    card.addView(Ui.label(a, "📅 " + L.t("HARMONOGRAM")));
+                    TextView er = Ui.text(a, "⚠ " + L.t("Nie udało się pobrać liczb harmonogramu") + (rs.status > 0 ? " (" + rs.status + ")" : "") + ". " + L.t("Dotknij, aby spróbować ponownie."), 12f, R.color.pr_muted);
+                    er.setOnClickListener(v -> loadHarmonogram(card, true));
+                    card.addView(er);
+                    return;
+                }
                 if (by == null && card.findViewWithTag("harmo_refresh") != null) {
                     // brak polaczenia — zostaje harmonogram z pamieci (nie zerujemy liczb)
                     setHarmoRefreshing(card, false);
