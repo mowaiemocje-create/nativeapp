@@ -89,6 +89,8 @@ public final class HarmoGoal {
                 JSONObject v = arr.optJSONObject(i);
                 if (v == null || vId.equals(v.optString("id", ""))) continue;
                 String dd = v.optString("date", "");
+                JSONArray pq = v.optJSONArray("visit_record_requirements");
+                if (pq == null || pq.length() == 0) continue; // poprzedni HARMONOGRAM = poprzedni termin z wymaganiami (zwykły dzień spotkania bez wymagań nie ucina okresu — inaczej liczby spadały do zera)
                 if (!dd.isEmpty() && dd.compareTo(vDate) < 0) { start = HarmoGoal.dayAfter(dd); break; } // nagrania z dnia poprzedniego harmonogramu naleza do starego okresu
             }
             if (start == null) start = visit.optString("created_at", "1970-01-01");
