@@ -6974,6 +6974,26 @@ var worker_default = {
         const cons = await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ? ORDER BY start_at", t0, t1);
         const me = String(who.email || "").toLowerCase(), allCalls = who.admin && url.searchParams.get("all") === "1";
         const calls = (await q("SELECT id, ns_student_id, student_name, day, time, note, trainer_email, called FROM call_days WHERE day = ? ORDER BY time", d)).filter((c) => allCalls || String(c.trainer_email || "").toLowerCase() === me || !c.trainer_email && who.admin);
+        const cIds = [...new Set(calls.map((c) => String(c.ns_student_id || "")).filter((x) => /^[0-9a-f-]{1,40}$/i.test(x)))];
+        if (cIds.length) {
+          try {
+            const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+            await pg.connect();
+            try {
+              const NM = {};
+              for (const u of (await pg.query("SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name FROM users WHERE id::text = ANY($1::text[])", [cIds])).rows) if (u.name) NM[u.id] = u.name;
+              calls.forEach((c) => {
+                if (NM[String(c.ns_student_id)]) c.student_name = NM[String(c.ns_student_id)];
+              });
+            } finally {
+              try {
+                await pg.end();
+              } catch (e) {
+              }
+            }
+          } catch (e) {
+          }
+        }
         const PU = base.people.map((p) => p.uid).filter(Boolean);
         const cards = {};
         if (PU.length) for (const r of await q("SELECT sid, ckey, card FROM course_tasks WHERE sid IN (" + PU.map(() => "?").join(",") + ")", ...PU)) {
