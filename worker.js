@@ -6946,6 +6946,7 @@ var worker_default = {
               people.push({ uid, res_id: o.r.id, days_src: o.r.days_src, created: null, sys: o.r.sys || (o.r.kind === "fluency" ? "" : "BASIC"), no: o.r.kind === "fluency" ? 2 : 1, kind: o.r.kind || "", day: o.ds.indexOf(d) + 1, ndays: o.ds.length, from: o.ds[0], to: o.ds[o.ds.length - 1], res_dates: o.ds, name0: o.r.student_name || o.r.to_email || "", email0: o.r.to_email || "", courses: L });
             }
           }
+          for (const p of people) if (p.uid && /^[0-9a-f-]{8,40}$/i.test(p.uid) && (Number(p.no) === 1 || /^BASIC/i.test(String(p.sys || "")))) await cdSeedFor(env, p.uid, d);
           base = { people, res: RES };
           if (people.length || cand.size) {
             const names = {};
@@ -6971,7 +6972,8 @@ var worker_default = {
         }
         const t0 = Math.floor(Date.parse(d + "T00:00:00Z") / 1e3) - 3600, t1 = t0 + 86400;
         const cons = await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ? ORDER BY start_at", t0, t1);
-        const calls = await q("SELECT id, ns_student_id, student_name, day, time, note, trainer_email, called FROM call_days WHERE day = ? ORDER BY time", d);
+        const me = String(who.email || "").toLowerCase(), allCalls = who.admin && url.searchParams.get("all") === "1";
+        const calls = (await q("SELECT id, ns_student_id, student_name, day, time, note, trainer_email, called FROM call_days WHERE day = ? ORDER BY time", d)).filter((c) => allCalls || String(c.trainer_email || "").toLowerCase() === me || !c.trainer_email && who.admin);
         const PU = base.people.map((p) => p.uid).filter(Boolean);
         const cards = {};
         if (PU.length) for (const r of await q("SELECT sid, ckey, card FROM course_tasks WHERE sid IN (" + PU.map(() => "?").join(",") + ")", ...PU)) {
@@ -8607,6 +8609,7 @@ var worker_default = {
           }
         }
         await env.DB.prepare("INSERT INTO course_len (uid, created, days, kind, note, by_email, at, sys, price, currency, cstart, cend, dates, sessions, hidden, extra, gcal_ids, res_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid, created) DO UPDATE SET days = excluded.days, kind = excluded.kind, note = excluded.note, by_email = excluded.by_email, at = excluded.at, sys = COALESCE(excluded.sys, course_len.sys), price = excluded.price, currency = excluded.currency, cstart = excluded.cstart, cend = excluded.cend, dates = excluded.dates, sessions = excluded.sessions, hidden = 0, gcal_ids = excluded.gcal_ids, res_id = excluded.res_id").bind(uid, cr, dl.length, kind.slice(0, 40), note, who.email, Math.floor(Date.now() / 1e3), sy, pr, String(b.currency || cur && cur.currency || "PLN").slice(0, 5), dl[0], dl[dl.length - 1], JSON.stringify(dl), ses, 0, cr.startsWith("x") ? 1 : 0, gIds.length ? JSON.stringify(gIds) : null, resId).run();
+        if (/^[0-9a-f-]{8,40}$/i.test(String(uid)) && dl.length) ctx.waitUntil(cdSeedFor(env, String(uid), dl[0]));
         return json({ ok: true, created: cr, price: pr, currency: String(b.currency || cur && cur.currency || "PLN").slice(0, 5), gcal: gStatus, gcal_error: gErr, gcal_link: gLink, gcal_cal: gCal, gcal_invited: gInv, events: gIds.length });
       }
       if (url.pathname === "/admin/course-len" && request.method === "POST") {
@@ -12545,7 +12548,7 @@ async function handleDocumentsList(request, env, url) {
   }
   const ids = sid ? [String(sid), ...resIds.filter((x) => x !== String(sid))].slice(0, 40) : [];
   const rows = sid ? (await env.DB.prepare("SELECT * FROM issued_documents WHERE ns_student_id IN (" + ids.map(() => "?").join(",") + ") ORDER BY created_at DESC LIMIT 200").bind(...ids).all()).results || [] : (await env.DB.prepare("SELECT id, ns_student_id, student_name, doc_type, issuer, number, title, created_by, created_at FROM issued_documents ORDER BY created_at DESC LIMIT 300").all()).results || [];
-  return json({ ok: true, is_admin: who.admin, documents: rows, issuers: await docIssuers(env) });
+  return json({ ok: true, is_admin: who.admin, documents: who.admin ? rows : rows.filter((r) => r.doc_type !== "disability"), issuers: await docIssuers(env) });
 }
 __name(handleDocumentsList, "handleDocumentsList");
 __name2(handleDocumentsList, "handleDocumentsList");
@@ -12560,6 +12563,7 @@ async function handleDocumentsAction(request, env, action) {
   if (who.forbidden) return json({ error: "Dokumenty wystawia trener" }, 403);
   await ensureDocTables(env);
   const now = Math.floor(Date.now() / 1e3);
+  if (!who.admin && (body.doc_type === "disability" || body.id && ["update", "send", "delete"].includes(action) && (await env.DB.prepare("SELECT doc_type FROM issued_documents WHERE id = ?").bind(Number(body.id) || 0).first() || {}).doc_type === "disability")) return json({ error: "Ten dokument jest dost\u0119pny tylko dla administratora" }, 403);
   if (action === "save") {
     if (!body.ns_student_id || !body.doc_type) return json({ error: "Brak kursanta lub rodzaju dokumentu" }, 400);
     const payload = body.payload && typeof body.payload === "object" ? body.payload : {};
@@ -25433,22 +25437,22 @@ var CD_LIB0 = [
 ];
 var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
 var CD_SET0 = [
-  [1, "A", "Napinanie ta\u015Bm\u0105 (Jacobson)", "Napinanie i rozlu\u017Anianie z ta\u015Bm\u0105, d\u0142o\u0144 na udzie (kotwica).", "", 0],
-  [1, "B", "Skan cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "", 1],
-  [1, "C", "Wydychanie samog\u0142osek leniwych \u2014 3 pozycje", "Na siedz\u0105co, na stoj\u0105co i w ruchu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 1],
-  [1, "C", "Nagraj samog\u0142oski i wy\u015Blij w aplikacji", "Nagraj seri\u0119 samog\u0142osek i wy\u015Blij nagranie trenerowi przez aplikacj\u0119.", "", 1],
-  [1, "D", "Samog\u0142oski trzyfazowe z rezonansem", "Faza leniwa \u2192 rezonans \u2192 wyciszenie.", "", 1],
-  [1, "D", "Samog\u0142oski \u2014 kierunkowanie g\u0142osu", "Wydychaj samog\u0142oski do wybranego punktu albo osoby.", "", 1],
-  [2, "E", "Sylaby \u2014 kierunkowanie g\u0142osu", "Wydychaj sylaby do punktu albo osoby, z kotwic\u0105.", "", 1],
-  [2, "G", "System \u22122", "\u0106wiczenia na systemie \u22122 (zaznaczone strza\u0142ki).", "", 1],
-  [2, "H", "Autoprezentacja", "Podziel autoprezentacj\u0119 na sylaby i prze\u0107wicz.", "", 1],
-  [2, "H", "Nagranie tekstu dla znajomych lub rodziny", "Nagraj tekst i wy\u015Blij go znajomym albo rodzinie.", "", 1],
-  [3, "E", "Zlepki dwusylabowe", "Zlepki dwusylabowe z odpowiedni\u0105 intonacj\u0105.", "", 1],
-  [3, "E", "Zlepki dwusylabowe z 3. palcem (1+1)", "Kciuk na pierwszej sylabie, 3. palec na drugiej.", "", 1],
-  [4, "E", "Zlepki trzysylabowe", "Zlepki trzysylabowe z intonacj\u0105.", "", 1],
-  [4, "H", "Zdania z 1, 2 i 3 zlepk\xF3w", "Uk\u0142adaj zdania z jednego, dw\xF3ch i trzech zlepk\xF3w sylabowych.", "", 1],
-  [5, "H", "G\u0142adkie przej\u015Bcia", "G\u0142adkie po\u0142\u0105czenia samog\u0142osek mi\u0119dzy wyrazami.", "", 1],
-  [5, "H", "Symulacje rozm\xF3w w sklepach", "Prze\u0107wicz dialog w sklepie, nagraj go, odegraj te\u017C rol\u0119 sprzedawcy.", "", 1],
+  [1, "A", "Napinanie z ta\u015Bm\u0105 (Jacobson)", "Napinanie i rozlu\u017Anianie z ta\u015Bm\u0105, d\u0142o\u0144 na udzie (kotwica).", "", 0],
+  [1, "B", "Skanowanie cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "", 0],
+  [1, "C", "Wydychanie samog\u0142osek leniwych \u2014 3 pozycje", "Na siedz\u0105co, na stoj\u0105co i w ruchu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 0],
+  [1, "C", "Nagraj samog\u0142oski i wy\u015Blij w aplikacji", "Nagraj seri\u0119 samog\u0142osek i wy\u015Blij nagranie trenerowi przez aplikacj\u0119.", "", 0, "sam"],
+  [1, "D", "Samog\u0142oski z rezonansem i intonacj\u0105", "Trzy fazy: leniwa \u2192 rezonans \u2192 wyciszenie; intonacja w g\xF3r\u0119, w d\xF3\u0142 i p\u0142asko.", "", 0],
+  [1, "D", "Samog\u0142oski \u2014 kierunkowanie g\u0142osu", "Wydychaj samog\u0142oski do wybranego punktu albo osoby.", "", 0],
+  [2, "E", "Sylaby \u2014 kierunkowanie g\u0142osu", "Wydychaj sylaby do punktu albo osoby, z kotwic\u0105.", "", 0],
+  [2, "G", "System \u22122", "\u0106wiczenia na systemie \u22122 (zaznaczone strza\u0142ki).", "", 0],
+  [2, "H", "Autoprezentacja", "Podziel autoprezentacj\u0119 na sylaby i prze\u0107wicz.", "", 0],
+  [2, "H", "Nagranie tekstu dla znajomych lub rodziny", "Nagraj tekst i wy\u015Blij go znajomym albo rodzinie.", "", 0, "sam"],
+  [3, "E", "Zlepki dwusylabowe", "Zlepki dwusylabowe z odpowiedni\u0105 intonacj\u0105.", "", 0],
+  [3, "E", "Zlepki dwusylabowe z 3. palcem (1+1)", "Kciuk na pierwszej sylabie, 3. palec na drugiej.", "", 0],
+  [4, "E", "Zlepki trzysylabowe", "Zlepki trzysylabowe z intonacj\u0105.", "", 0],
+  [4, "H", "Zdania z 1, 2 i 3 zlepk\xF3w", "Uk\u0142adaj zdania z jednego, dw\xF3ch i trzech zlepk\xF3w sylabowych.", "", 0],
+  [5, "H", "G\u0142adkie przej\u015Bcia", "G\u0142adkie po\u0142\u0105czenia samog\u0142osek mi\u0119dzy wyrazami.", "", 0],
+  [5, "H", "Symulacje rozm\xF3w w sklepach", "Prze\u0107wicz dialog w sklepie, nagraj go, odegraj te\u017C rol\u0119 sprzedawcy.", "", 0],
   [6, "H", "Autoprezentacja zlepkowa", "Autoprezentacja podzielona na zlepki, z sylabami akcentowymi.", "", 1]
 ];
 async function cdSetList(env) {
@@ -25467,7 +25471,7 @@ async function cdSetInsert(env, sid, w, day, n, by) {
   let o = mx && mx.m || 0, added = 0;
   for (const x of L) {
     if (have.has(x[2])) continue;
-    await env.DB.prepare("INSERT INTO cd_item (sid, who, day, kind, cat, name, instr, sets, place, media, req, ord, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(sid, w, day, "ex", x[1] || "H", x[2], x[3] || "", Number(x[5]) || null, "set", x[4] || "", 1, ++o, by, Date.now()).run();
+    await env.DB.prepare("INSERT INTO cd_item (sid, who, day, kind, cat, name, instr, sets, place, media, req, ord, by_email, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(sid, w, day, "ex", x[1] || "H", x[2], x[3] || "", Number(x[5]) || null, x[6] === "sam" ? "sam" : "set", x[4] || "", 1, ++o, by, Date.now()).run();
     added++;
   }
   return added;
@@ -25475,11 +25479,24 @@ async function cdSetInsert(env, sid, w, day, n, by) {
 __name(cdSetInsert, "cdSetInsert");
 async function cdSeed(env, sid, day, c, w) {
   if (!c || !c.on || c.skey !== "BASIC") return;
-  const r = await env.DB.prepare("INSERT OR IGNORE INTO cd_seed (sid, who, day, at) VALUES (?, ?, ?, ?)").bind(sid, w, day, Date.now()).run();
-  if (!r.meta || !r.meta.changes) return;
-  await cdSetInsert(env, sid, w, day, c.day, "set");
+  const ds = (c.dates && c.dates.length ? c.dates : [day]).slice(0, 30);
+  for (let i = 0; i < ds.length; i++) {
+    const r = await env.DB.prepare("INSERT OR IGNORE INTO cd_seed (sid, who, day, at) VALUES (?, ?, ?, ?)").bind(sid, w, ds[i], Date.now()).run();
+    if (r.meta && r.meta.changes) await cdSetInsert(env, sid, w, ds[i], Math.min(i + 1, 30), "set");
+  }
 }
 __name(cdSeed, "cdSeed");
+async function cdSeedFor(env, sid, day) {
+  try {
+    await cdTables(env);
+    const c = await cdCourse(env, sid, day);
+    if (!c.on || c.skey !== "BASIC") return;
+    const p = await env.DB.prepare("SELECT child_name FROM cd_person WHERE sid = ?").bind(sid).first();
+    await cdSeed(env, sid, day, c, p && p.child_name ? "c" : "p");
+  } catch (e) {
+  }
+}
+__name(cdSeedFor, "cdSeedFor");
 var CD_BOOKS = { basic: { t: "Ksi\u0105\u017Ceczka Basic", sys: ["BASIC"] }, u1: { t: "Ksi\u0105\u017Ceczka U1 + U1K", sys: ["U1", "U1K"] }, fix: { t: "Ksi\u0105\u017Ceczka FIX + K1", sys: ["FIX"] } };
 var cdBookKey = /* @__PURE__ */ __name((id) => "materialy/ksiazeczki/" + id + ".pdf", "cdBookKey");
 async function cdBooks(env) {
@@ -25911,7 +25928,7 @@ async function handleCd(request, env, url) {
   if (P === "/cd/admin/sets") {
     if (request.method === "POST") {
       if (!who.admin) return json({ error: "Set zmienia administrator" }, 403);
-      const L = (Array.isArray(body.set) ? body.set : []).map((x) => [Math.max(1, Math.min(30, Number(x[0]) || 1)), String(x[1] || "H").slice(0, 2), String(x[2] || "").trim().slice(0, 160), String(x[3] || "").slice(0, 600), String(x[4] || "").trim().slice(0, 400), Math.max(0, Math.min(20, Number(x[5]) || 0))]).filter((x) => x[2]).slice(0, 80);
+      const L = (Array.isArray(body.set) ? body.set : []).map((x) => [Math.max(1, Math.min(30, Number(x[0]) || 1)), String(x[1] || "H").slice(0, 2), String(x[2] || "").trim().slice(0, 160), String(x[3] || "").slice(0, 600), String(x[4] || "").trim().slice(0, 400), Math.max(0, Math.min(20, Number(x[5]) || 0)), x[6] === "sam" ? "sam" : "set"]).filter((x) => x[2]).slice(0, 80);
       await appSettingSet(env, "cd_sets", L.length ? JSON.stringify(L) : "");
     }
     return json({ ok: true, set: await cdSetList(env), defaults: CD_SET0 });
