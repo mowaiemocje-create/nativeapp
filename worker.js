@@ -5835,6 +5835,27 @@ var worker_default = {
       if (url.pathname === "/diary-reply/audio" && request.method === "DELETE") {
         return await handleDiaryReplyDeleteAudio(request, env, url);
       }
+      if (url.pathname === "/harmonogram/mine" && request.method === "GET") {
+        const user = await requireNsBridgeUser(request, env);
+        if (!user) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS" }, 401);
+        const pgS = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        let sid = null;
+        try {
+          await pgS.connect();
+          sid = ((await pgS.query("SELECT id::text AS id FROM users WHERE LOWER(email) = LOWER($1) ORDER BY created_at LIMIT 1", [user.email])).rows[0] || {}).id || null;
+        } catch (e) {
+          return json({ error: "B\u0142\u0105d bazy NS: " + e.message }, 500);
+        } finally {
+          try {
+            await pgS.end();
+          } catch (e) {
+          }
+        }
+        if (!sid) return json({ ok: true, collection: [], stats: [] });
+        const u2 = new URL(url.toString());
+        u2.searchParams.set("stats", "1");
+        return await handleTrainerVisitDates(request, env, u2, { studentId: sid });
+      }
       if (url.pathname === "/trainer/visit-dates" && request.method === "GET") {
         const _t0 = Date.now(), _r = await handleTrainerVisitDates(request, env, url), _ms = Date.now() - _t0;
         if (_ms > 3e3) await speedReqLog(env, "panel /trainer/visit-dates", _ms, _r.status, url.searchParams.get("ns_email"));
@@ -9692,7 +9713,7 @@ var worker_default = {
         if (!user) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS" }, 401);
         const dateFrom = url.searchParams.get("date_from") || "1970-01-01";
         const dateTo = url.searchParams.get("date_to") || "2999-12-31";
-        const stats = await harmoStatsCached(env, user.email, dateFrom, dateTo);
+        const stats = await harmoStatsCached(env, user.email, dateFrom, dateTo, url.searchParams.get("fresh") === "1");
         return json({ ok: true, ...stats });
       }
       if (url.pathname === "/dashboard" && request.method === "GET") {
@@ -10409,7 +10430,7 @@ async function syncNeedsCorrectionFromPostgres(env, localUserId, nsEmail) {
 }
 __name(syncNeedsCorrectionFromPostgres, "syncNeedsCorrectionFromPostgres");
 __name2(syncNeedsCorrectionFromPostgres, "syncNeedsCorrectionFromPostgres");
-async function harmoStatsCached(env, nsEmail, dateFrom, dateTo) {
+async function harmoStatsCached(env, nsEmail, dateFrom, dateTo, fresh) {
   const em = String(nsEmail).toLowerCase(), k = em + "|" + dateFrom + "|" + dateTo, now = Math.floor(Date.now() / 1e3);
   let row = null;
   try {
@@ -10418,25 +10439,27 @@ async function harmoStatsCached(env, nsEmail, dateFrom, dateTo) {
   } catch (e) {
   }
   const recompute = /* @__PURE__ */ __name(async () => {
-    const st = await fetchHarmonogramStatsFromPostgres(env, nsEmail, dateFrom, dateTo);
+    const st2 = await fetchHarmonogramStatsFromPostgres(env, nsEmail, dateFrom, dateTo);
     try {
-      await env.DB.prepare("INSERT INTO harmo_stats_cache (k, email, body, at) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET body = excluded.body, at = excluded.at").bind(k, em, JSON.stringify(st), Math.floor(Date.now() / 1e3)).run();
+      await env.DB.prepare("INSERT INTO harmo_stats_cache (k, email, body, at) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET body = excluded.body, at = excluded.at").bind(k, em, JSON.stringify(st2), Math.floor(Date.now() / 1e3)).run();
     } catch (e) {
     }
-    return st;
+    return st2;
   }, "recompute");
+  let st = null;
   if (row) {
-    let st = null;
     try {
       st = JSON.parse(row.body);
     } catch (e) {
     }
-    if (st) {
-      if (row.at < now - 600) speedLater(recompute());
-      return st;
-    }
   }
-  return await recompute();
+  if (st && !fresh && row.at >= now - 60) return st;
+  try {
+    return await recompute();
+  } catch (e) {
+    if (st) return st;
+    throw e;
+  }
 }
 __name(harmoStatsCached, "harmoStatsCached");
 __name2(harmoStatsCached, "harmoStatsCached");
@@ -10512,7 +10535,7 @@ async function fetchHarmonogramStatsFromPostgres(env, nsEmail, dateFrom, dateTo)
          COUNT(*) FILTER (WHERE r.is_correct = true AND r.reviewed_at IS NOT NULL) AS correct
        FROM records r
        JOIN users u ON u.id = r.user_id
-       WHERE u.email = $1 AND r.deleted_at IS NULL AND r.created_at >= $2 AND r.created_at < ($3::date + interval '1 day')
+       WHERE LOWER(u.email) = LOWER($1) AND r.deleted_at IS NULL AND r.created_at >= $2 AND r.created_at < ($3::date + interval '1 day')
          AND COALESCE(r.review_details, '') NOT LIKE '\u{1F6AB}%'`,
       [nsEmail, dateFrom, dateTo]
     );
@@ -10528,7 +10551,7 @@ async function fetchHarmonogramStatsFromPostgres(env, nsEmail, dateFrom, dateTo)
        JOIN users u ON u.id = r.user_id
        LEFT JOIN record_categories rc ON rc.id = r.record_category_id
        LEFT JOIN record_category_translations rc_t ON rc_t.record_category_id = rc.id AND rc_t.locale = 'pl'
-       WHERE u.email = $1 AND r.deleted_at IS NULL AND r.created_at >= $2 AND r.created_at < ($3::date + interval '1 day')
+       WHERE LOWER(u.email) = LOWER($1) AND r.deleted_at IS NULL AND r.created_at >= $2 AND r.created_at < ($3::date + interval '1 day')
          AND COALESCE(r.review_details, '') NOT LIKE '\u{1F6AB}%'
        GROUP BY r.record_category_id, rc_t.name`,
       [nsEmail, dateFrom, dateTo]
@@ -12281,11 +12304,11 @@ function warsawIso(d) {
   return local + sign + String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0");
 }
 __name(warsawIso, "warsawIso");
-async function handleTrainerVisitDates(request, env, url) {
-  const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+async function handleTrainerVisitDates(request, env, url, self) {
+  const who = self ? { admin: true, self: true } : await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
   if (who.forbidden) return json({ error: "Tylko trener/admin" }, 403);
-  const studentId = url.searchParams.get("student_id");
+  const studentId = self ? self.studentId : url.searchParams.get("student_id");
   if (!studentId) return json({ error: "Brak student_id" }, 400);
   const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
   try {
@@ -12346,7 +12369,7 @@ async function handleTrainerVisitDates(request, env, url) {
       }, "prevDay");
       const stu = (await pg.query(`SELECT created_at FROM users WHERE id = $1` + nocache, [studentId])).rows[0];
       const recs = (await pg.query(
-        `SELECT r.id::text AS id, r.record_category_id AS cat, r.date, r.is_correct, r.record_file, now() AS _fresh
+        `SELECT r.id::text AS id, r.record_category_id AS cat, r.date, r.created_at, r.is_correct, r.record_file, now() AS _fresh
            FROM records r WHERE r.user_id = $1 AND r.deleted_at IS NULL` + nocache,
         [studentId]
       )).rows;
@@ -12383,7 +12406,7 @@ async function handleTrainerVisitDates(request, env, url) {
           } catch (e) {
           }
         }
-        return { id: r.id, cat: r.cat, day: warsawDay(r.date), ok: r.is_correct === true, sys: sysNorm(sy) };
+        return { id: r.id, cat: r.cat, day: warsawDay(r.created_at || r.date), ok: r.is_correct === true, sys: sysNorm(sy) };
       });
       let diaryDays = [];
       try {
@@ -12397,14 +12420,14 @@ async function handleTrainerVisitDates(request, env, url) {
         return d.toISOString().slice(0, 10);
       }, "addDays");
       const periods = v.rows.map((row) => {
-        const visitDay = warsawDay(row.date), to = prevDay(visitDay);
+        const visitDay = warsawDay(row.date), to = visitDay;
         const gm = String(row.additional_requirements || "").match(/⏰\s*Dogrywka:\s*(\d+)/);
         const sm2 = String(row.additional_requirements || "").match(/🎛\s*System mowy:\s*(.+?)\s*$/m);
         const p = { row, from, to, grace: gm ? Math.min(20, Number(gm[1])) : 3, per: {}, sys: sm2 ? sysNorm(sm2[1]) : "" };
         reqs.filter((r) => r.visit_date_id === row.id).forEach((r) => {
           p.per[r.record_category_id] = { category_id: r.record_category_id, category_name: r.name_pl || catNames[r.record_category_id] || "", required_records: Number(r.records_count) || 0, all_records: 0, correct_records: 0, late_records: 0 };
         });
-        from = visitDay;
+        from = addDays(visitDay, 1);
         return p;
       });
       const pOf = /* @__PURE__ */ __name((day) => periods.findIndex((p) => day >= p.from && day <= p.to), "pOf");
@@ -12451,11 +12474,6 @@ async function handleTrainerVisitDates(request, env, url) {
           if (!tgt || tgt.sys === p.sys) continue;
           const c = p.per[canon(p, r.cat)];
           if (!c || !(c.required_records > 0) || c.correct_records >= c.required_records) continue;
-          if (oi >= 0) {
-            const q = cell(periods[oi], r.cat);
-            q.all_records--;
-            q.correct_records--;
-          }
           c.all_records++;
           c.correct_records++;
           c.late_records++;
@@ -12475,11 +12493,6 @@ async function handleTrainerVisitDates(request, env, url) {
           if (owner[i] !== -1 && owner[i] <= pi) continue;
           const c = p.per[canon(p, r.cat)];
           if (!c || !(c.required_records > 0) || c.correct_records >= c.required_records) continue;
-          if (owner[i] >= 0) {
-            const q = cell(periods[owner[i]], r.cat);
-            q.all_records--;
-            q.correct_records--;
-          }
           c.all_records++;
           c.correct_records++;
           c.late_records++;
