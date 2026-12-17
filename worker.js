@@ -6992,7 +6992,11 @@ var worker_default = {
           await cache.put(ck, new Response(JSON.stringify(base), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=300" } }));
         }
         const t0 = Math.floor(Date.parse(d + "T00:00:00Z") / 1e3) - 3600, t1 = t0 + 86400;
-        const cons = await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ? ORDER BY start_at", t0, t1);
+        try {
+          await consTable(env);
+        } catch (e) {
+        }
+        const cons = (await q("SELECT id, name, email, start_at, minutes, mode, status, created_by, trainer_email FROM consultations WHERE start_at BETWEEN ? AND ? ORDER BY start_at", t0, t1)).filter((r) => who.admin && url.searchParams.get("all") === "1" || consOwner(r) === String(who.email || "").toLowerCase() || !consOwner(r) && who.admin);
         const me = String(who.email || "").toLowerCase(), allCalls = who.admin && url.searchParams.get("all") === "1";
         const calls = (await q("SELECT id, ns_student_id, student_name, day, time, note, trainer_email, called FROM call_days WHERE day = ? ORDER BY time", d)).filter((c) => allCalls || String(c.trainer_email || "").toLowerCase() === me || !c.trainer_email && who.admin);
         const cIds = [...new Set(calls.map((c) => String(c.ns_student_id || "")).filter((x) => /^[0-9a-f-]{1,40}$/i.test(x)))];
@@ -15952,8 +15956,15 @@ __name(handleShowcase, "handleShowcase");
 var CONS_MEET = "https://meet.google.com/qdr-cnva-eky";
 var CONS_WA = "+48 607 062 701";
 var CONS_WA_LINK = "https://wa.me/48607062701";
+var CONS_LIVE = {
+  pl: { where: "Konsultacja odb\u0119dzie si\u0119 <b>stacjonarnie</b>, w naszej szkole:", map: "Poka\u017C na mapie", tips: "Prosz\u0119 przyj\u015B\u0107 kilka minut wcze\u015Bniej. W razie problem\xF3w z dojazdem albo sp\xF3\u017Anienia prosz\u0119 o telefon: <b>607 062 701</b>." },
+  sk: { where: "Konzult\xE1cia prebehne <b>osobne</b> v na\u0161ej \u0161kole:", map: "Zobrazi\u0165 na mape", tips: "Pros\xEDm, pr\xED\u010Fte o p\xE1r min\xFAt sk\xF4r. V pr\xEDpade probl\xE9mov s cestou alebo me\u0161kania pros\xEDm zavolajte: <b>+48 607 062 701</b>." },
+  cs: { where: "Konzultace prob\u011Bhne <b>osobn\u011B</b> v na\u0161\xED \u0161kole:", map: "Zobrazit na map\u011B", tips: "P\u0159ij\u010Fte pros\xEDm o p\xE1r minut d\u0159\xEDve. P\u0159i pot\xED\u017E\xEDch s cestou nebo zpo\u017Ed\u011Bn\xED pros\xEDm zavolejte: <b>+48 607 062 701</b>." },
+  en: { where: "The consultation will take place <b>in person</b> at our school:", map: "Show on map", tips: "Please arrive a few minutes early. If you have trouble getting here or are running late, please call: <b>+48 607 062 701</b>." }
+};
 var CONS_TXT = {
   pl: {
+    live: "Konsultacja odb\u0119dzie si\u0119 <b>stacjonarnie w Szkole Nowej Mowy</b>: Rynek 3/1A, 43-190 Miko\u0142\xF3w.",
     subj: "Konsultacja \u2014 Szko\u0142a Nowej Mowy",
     hi: "Dzie\u0144 dobry",
     conf: "potwierdzam termin konsultacji",
@@ -15970,6 +15981,7 @@ var CONS_TXT = {
     days: ["niedziela", "poniedzia\u0142ek", "wtorek", "\u015Broda", "czwartek", "pi\u0105tek", "sobota"]
   },
   sk: {
+    live: "Konzult\xE1cia prebehne <b>osobne v \u0160kole Novej re\u010Di</b>: Rynek 3/1A, 43-190 Miko\u0142\xF3w (Po\u013Esko).",
     subj: "Konzult\xE1cia \u2014 \u0160kola Novej re\u010Di",
     hi: "Dobr\xFD de\u0148",
     conf: "potvrdzujem term\xEDn konzult\xE1cie",
@@ -15986,6 +15998,7 @@ var CONS_TXT = {
     days: ["nede\u013Ea", "pondelok", "utorok", "streda", "\u0161tvrtok", "piatok", "sobota"]
   },
   cs: {
+    live: "Konzultace prob\u011Bhne <b>osobn\u011B ve \u0160kole Nov\xE9 \u0159e\u010Di</b>: Rynek 3/1A, 43-190 Miko\u0142\xF3w (Polsko).",
     subj: "Konzultace \u2014 \u0160kola Nov\xE9 \u0159e\u010Di",
     hi: "Dobr\xFD den",
     conf: "potvrzuji term\xEDn konzultace",
@@ -16002,6 +16015,7 @@ var CONS_TXT = {
     days: ["ned\u011Ble", "pond\u011Bl\xED", "\xFAter\xFD", "st\u0159eda", "\u010Dtvrtek", "p\xE1tek", "sobota"]
   },
   en: {
+    live: "The consultation will take place <b>in person at the New Speech School</b>: Rynek 3/1A, 43-190 Miko\u0142\xF3w, Poland.",
     subj: "Consultation \u2014 New Speech School",
     hi: "Hello",
     conf: "I confirm the date of your consultation",
@@ -16024,8 +16038,14 @@ async function consTable(env) {
     await env.DB.prepare("ALTER TABLE consultations ADD COLUMN gcal_error TEXT").run();
   } catch (e) {
   }
+  try {
+    await env.DB.prepare("ALTER TABLE consultations ADD COLUMN trainer_email TEXT").run();
+  } catch (e) {
+  }
 }
 __name(consTable, "consTable");
+var consOwner = /* @__PURE__ */ __name((r) => String(r.trainer_email || r.created_by || "").toLowerCase(), "consOwner");
+var consMine = /* @__PURE__ */ __name((r, who) => !!who.admin || consOwner(r) === String(who.email || "").toLowerCase(), "consMine");
 function consWhen(startAt, lang) {
   const T = CONS_TXT[lang] || CONS_TXT.pl, d = new Date(startAt * 1e3);
   const p = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short" }).formatToParts(d);
@@ -16037,8 +16057,10 @@ __name(consWhen, "consWhen");
 function consMailHtml(c) {
   const T = CONS_TXT[c.lang] || CONS_TXT.pl, w = consWhen(c.start_at, c.lang), first = String(c.name || "").trim().split(/\s+/)[0] || "";
   const btn = /* @__PURE__ */ __name((href, t, bg) => '<a href="' + href + '" style="display:inline-block;background:' + bg + ';color:#fff;text-decoration:none;font-weight:700;padding:11px 20px;border-radius:10px">' + t + "</a>", "btn");
-  const how = c.mode === "whatsapp" ? "<p>" + T.wa.replace("{n}", CONS_WA) + "</p><p>" + btn(CONS_WA_LINK, "\u{1F4AC} " + T.waBtn, "#25D366") + "</p>" : "<p>" + T.meet + "</p><p>" + btn(CONS_MEET, "\u{1F3A5} " + T.meetBtn, "#1A73E8") + '</p><p style="font-size:13px;color:#6B5B43">' + CONS_MEET + "</p>";
-  return '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#2B2419;max-width:560px"><p>' + T.hi + (first ? " " + ofEsc(first) : "") + ",</p><p>" + T.conf + ':</p><p style="font-size:18px;font-weight:700;background:#FFF6E5;border-radius:10px;padding:12px 14px;margin:8px 0">\u{1F4C5} ' + w.wd + ", " + w.date + " \xB7 " + T.at + " " + w.time + (c.minutes ? ' <span style="font-weight:400;font-size:14px">(' + T.approx + " " + c.minutes + " " + T.min + ")</span>" : "") + "</p>" + how + '<p style="background:#FDECEC;border-radius:10px;padding:10px 14px">' + T.cam + "</p>" + (c.note ? "<p>" + ofEsc(c.note).replace(/\n/g, "<br>") + "</p>" : "") + "<p>" + T.change + "</p><p>" + T.sign + "</p></div>";
+  const MAP = "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent("Rynek 3, 43-190 Miko\u0142\xF3w");
+  const LV = CONS_LIVE[c.lang] || CONS_LIVE.pl;
+  const how = c.mode === "live" ? '<p style="background:#EEF3EC;border-radius:10px;padding:12px 14px;margin:8px 0">\u{1F3EB} ' + LV.where + '<br><b style="font-size:16px">Szko\u0142a Nowej Mowy</b><br>Rynek 3/1A, 43-190 Miko\u0142\xF3w</p><p>' + btn(MAP, "\u{1F4CD} " + LV.map, "#2E7D4F") + "</p><p>" + LV.tips + "</p>" : c.mode === "whatsapp" ? "<p>" + T.wa.replace("{n}", CONS_WA) + "</p><p>" + btn(CONS_WA_LINK, "\u{1F4AC} " + T.waBtn, "#25D366") + "</p>" : "<p>" + T.meet + "</p><p>" + btn(CONS_MEET, "\u{1F3A5} " + T.meetBtn, "#1A73E8") + '</p><p style="font-size:13px;color:#6B5B43">' + CONS_MEET + "</p>";
+  return '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#2B2419;max-width:560px"><p>' + T.hi + (first ? " " + ofEsc(first) : "") + ",</p><p>" + T.conf + ':</p><p style="font-size:18px;font-weight:700;background:#FFF6E5;border-radius:10px;padding:12px 14px;margin:8px 0">\u{1F4C5} ' + w.wd + ", " + w.date + " \xB7 " + T.at + " " + w.time + (c.minutes ? ' <span style="font-weight:400;font-size:14px">(' + T.approx + " " + c.minutes + " " + T.min + ")</span>" : "") + "</p>" + how + (c.mode === "live" ? "" : '<p style="background:#FDECEC;border-radius:10px;padding:10px 14px">' + T.cam + "</p>") + (c.note ? "<p>" + ofEsc(c.note).replace(/\n/g, "<br>") + "</p>" : "") + "<p>" + T.change + "</p><p>" + T.sign + "</p></div>";
 }
 __name(consMailHtml, "consMailHtml");
 async function consGcal(env, c, who) {
@@ -16046,13 +16068,14 @@ async function consGcal(env, c, who) {
   if (!auth) return { id: null, error: "Kalendarz Google nie jest po\u0142\u0105czony (Ustawienia \u2192 Google)" };
   const start = c.start_at * 1e3, mode = c.mode, name = c.name, email = c.email;
   const body = {
-    summary: "\u{1F4DE} Konsultacja: " + (name || email) + (mode === "whatsapp" ? " (WhatsApp)" : " (Meet)"),
-    description: [mode === "whatsapp" ? "WhatsApp \u2014 kursant napisze 10 min przed na " + CONS_WA + (c.phone ? "\nTelefon: " + c.phone : "") : "Google Meet: " + CONS_MEET, email ? "E-mail: " + email : "", c.note, "\u{1F4F7} Kursant ma mie\u0107 w\u0142\u0105czon\u0105 kamerk\u0119", "Dodane z panelu trenera (konsultacje)"].filter(Boolean).join("\n"),
+    summary: "\u{1F4DE} Konsultacja: " + (name || email) + (mode === "whatsapp" ? " (WhatsApp)" : mode === "live" ? " (stacjonarnie)" : " (Meet)"),
+    description: [mode === "live" ? "Stacjonarnie \u2014 Szko\u0142a Nowej Mowy, Rynek 3/1A, Miko\u0142\xF3w" + (c.phone ? "\nTelefon: " + c.phone : "") : mode === "whatsapp" ? "WhatsApp \u2014 kursant napisze 10 min przed na " + CONS_WA + (c.phone ? "\nTelefon: " + c.phone : "") : "Google Meet: " + CONS_MEET, email ? "E-mail: " + email : "", c.note, "\u{1F4F7} Kursant ma mie\u0107 w\u0142\u0105czon\u0105 kamerk\u0119", "Dodane z panelu trenera (konsultacje)"].filter(Boolean).join("\n"),
     start: { dateTime: new Date(start).toISOString(), timeZone: "Europe/Warsaw" },
     end: { dateTime: new Date(start + (c.minutes || 60) * 6e4).toISOString(), timeZone: "Europe/Warsaw" },
     reminders: { useDefault: false, overrides: [{ method: "popup", minutes: 30 }, { method: "popup", minutes: 10 }] }
   };
   if (mode === "meet") body.location = CONS_MEET;
+  else if (mode === "live") body.location = "Szko\u0142a Nowej Mowy, Rynek 3/1A, 43-190 Miko\u0142\xF3w";
   let qs = "";
   if (auth.mode === "oauth") {
     const g = [who && who.email].concat(callDaysCc(env)).map((e) => String(e || "").trim().toLowerCase()).filter((e) => /@/.test(e) && e !== String(email || "").toLowerCase());
@@ -16077,7 +16100,7 @@ async function consCreate(env, b, who) {
   const email = String(b.email || "").trim().toLowerCase(), name = String(b.name || "").trim().slice(0, 120);
   const start = Date.parse(String(b.start || ""));
   if (!isFinite(start)) throw new Error("Z\u0142a data i godzina");
-  const mode = b.mode === "whatsapp" ? "whatsapp" : "meet", lang = CONS_TXT[b.lang] ? b.lang : "pl", minutes = Math.max(10, Math.min(240, parseInt(b.minutes, 10) || 60));
+  const mode = b.mode === "whatsapp" ? "whatsapp" : b.mode === "live" ? "live" : "meet", lang = CONS_TXT[b.lang] ? b.lang : "pl", minutes = Math.max(10, Math.min(240, parseInt(b.minutes, 10) || 60));
   const c = { name, email, phone: String(b.phone || "").slice(0, 40), start_at: Math.floor(start / 1e3), minutes, mode, lang, note: String(b.note || "").slice(0, 1e3) };
   let evId = null, gerr = null;
   if (b.calendar !== false) {
@@ -16096,6 +16119,8 @@ async function consCreate(env, b, who) {
     }
   }
   const r = await env.DB.prepare("INSERT INTO consultations (name, email, phone, start_at, minutes, mode, lang, note, gcal_event_id, gcal_error, mail_at, mail_error, status, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?)").bind(name, email, c.phone, c.start_at, minutes, mode, lang, c.note, evId, b.calendar !== false ? gerr : null, mailAt, merr, who.email, Math.floor(Date.now() / 1e3)).run();
+  const tr = String(who.admin && b.trainer_email || who.email || "").trim().toLowerCase().slice(0, 120);
+  if (r.meta && r.meta.last_row_id) await env.DB.prepare("UPDATE consultations SET trainer_email = ? WHERE id = ?").bind(tr, r.meta.last_row_id).run();
   return { ok: true, id: r.meta && r.meta.last_row_id, calendar: evId ? "ok" : gerr, mail: mailAt ? "ok" : email ? merr : "bez maila" };
 }
 __name(consCreate, "consCreate");
@@ -16112,11 +16137,31 @@ async function consHandle(request, env, url) {
       const start = Date.parse(String(q.start || ""));
       if (!isFinite(start)) return json({ error: "Z\u0142a data" }, 400);
       const lg = CONS_TXT[q.lang] ? q.lang : "pl", wq = consWhen(Math.floor(start / 1e3), lg);
-      return json({ ok: true, to: q.email || "", subject: CONS_TXT[lg].subj + " \xB7 " + wq.date + " " + wq.time, html: consMailHtml({ name: q.name, start_at: Math.floor(start / 1e3), minutes: parseInt(q.minutes, 10) || 60, mode: q.mode === "whatsapp" ? "whatsapp" : "meet", lang: lg, note: q.note || "" }) });
+      return json({ ok: true, to: q.email || "", subject: CONS_TXT[lg].subj + " \xB7 " + wq.date + " " + wq.time, html: consMailHtml({ name: q.name, start_at: Math.floor(start / 1e3), minutes: parseInt(q.minutes, 10) || 60, mode: q.mode === "whatsapp" ? "whatsapp" : q.mode === "live" ? "live" : "meet", lang: lg, note: q.note || "" }) });
+    }
+    if (url.pathname === "/consultations/survey") {
+      const r = await env.DB.prepare("SELECT * FROM consultations WHERE id = ?").bind(Number(g("id")) || 0).first();
+      if (!r) return json({ error: "Nie ma takiej konsultacji" }, 404);
+      if (!consMine(r, who)) return json({ error: "To konsultacja innego trenera" }, 403);
+      const L = await svList(env);
+      if (!L.ok) return json(L, 400);
+      const em = String(r.email || "").trim().toLowerCase(), nm = String(r.name || "").trim().toLowerCase();
+      const hit = (L.items || []).filter((x) => em && String(x.email || "").trim().toLowerCase() === em || !em && nm && String(x.name || "").trim().toLowerCase() === nm);
+      try {
+        await auditLog(env, null, request, who, "\u{1F4CB} ankieta z konsultacji", r.name || r.email || "", String(r.id));
+      } catch (e) {
+      }
+      return json({ ok: true, header: L.header, items: hit.slice(-1) });
     }
     if (url.pathname === "/consultations/update" && request.method === "POST") {
       const r = await env.DB.prepare("SELECT * FROM consultations WHERE id = ?").bind(Number(q.id) || 0).first();
       if (!r) return json({ error: "Nie ma takiej konsultacji" }, 404);
+      if (!consMine(r, who)) return json({ error: "To konsultacja innego trenera" }, 403);
+      if (q.trainer_email !== void 0) {
+        if (!who.admin) return json({ error: "Trenera przypisuje administrator" }, 403);
+        await env.DB.prepare("UPDATE consultations SET trainer_email = ? WHERE id = ?").bind(String(q.trainer_email || "").trim().toLowerCase().slice(0, 120), r.id).run();
+        return json({ ok: true });
+      }
       if (q.delete) {
         if (r.gcal_event_id) {
           try {
@@ -16134,10 +16179,24 @@ async function consHandle(request, env, url) {
         return json({ ok: true, calendar: g2.id ? "ok" : g2.error });
       }
       if (q.status) await env.DB.prepare("UPDATE consultations SET status = ? WHERE id = ?").bind(String(q.status).slice(0, 20), r.id).run();
+      if (q.mode) {
+        const m = q.mode === "whatsapp" ? "whatsapp" : q.mode === "live" ? "live" : "meet";
+        await env.DB.prepare("UPDATE consultations SET mode = ? WHERE id = ?").bind(m, r.id).run();
+        r.mode = m;
+      }
+      if (q.resend) {
+        if (!r.email || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(r.email)) return json({ error: "Brak poprawnego e-maila" }, 400);
+        const lang = CONS_TXT[r.lang] ? r.lang : "pl", account = await appSettingGet(env, "google_account") || "", w = consWhen(r.start_at, lang), T = CONS_TXT[lang];
+        const html = '<p style="font-family:Arial,sans-serif;font-size:13px;color:#8A4B0C;background:#FFF6E5;border-radius:8px;padding:8px 12px">' + (lang === "pl" ? "Poprawiona wiadomo\u015B\u0107 \u2014 prosz\u0119 kierowa\u0107 si\u0119 t\u0105 informacj\u0105." : lang === "en" ? "Corrected message \u2014 please follow this information." : lang === "cs" ? "Opraven\xE1 zpr\xE1va \u2014 \u0159i\u010Fte se pros\xEDm touto informac\xED." : "Opraven\xE1 spr\xE1va \u2014 ria\u010Fte sa pros\xEDm touto inform\xE1ciou.") + "</p>" + consMailHtml(Object.assign({}, r, { lang }));
+        const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: r.email, replyTo: account || who.email, subject: T.subj + " \xB7 " + w.date + " " + w.time, html }));
+        if (!(sres && sres.ok)) return json({ error: sres && sres.error || "nie wys\u0142ano" }, 400);
+        await env.DB.prepare("UPDATE consultations SET mail_at = ?, mail_error = NULL WHERE id = ?").bind(Math.floor(Date.now() / 1e3), r.id).run();
+      }
       return json({ ok: true });
     }
-    const rows = (await env.DB.prepare("SELECT * FROM consultations WHERE start_at >= ? ORDER BY start_at").bind(Math.floor(Date.now() / 1e3) - 30 * 86400).all()).results || [];
-    return json({ ok: true, meet: CONS_MEET, wa: CONS_WA, items: rows });
+    const since = g("all") === "1" ? 0 : Math.floor(Date.now() / 1e3) - 30 * 86400;
+    const rows = ((await env.DB.prepare("SELECT * FROM consultations WHERE start_at >= ? ORDER BY start_at DESC LIMIT 1000").bind(since).all()).results || []).filter((r) => consMine(r, who));
+    return json({ ok: true, admin: !!who.admin, meet: CONS_MEET, wa: CONS_WA, items: rows });
   } catch (e) {
     return json({ error: String(e && e.message || e) }, 400);
   }
