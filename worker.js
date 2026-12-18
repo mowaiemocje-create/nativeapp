@@ -25492,7 +25492,8 @@ async function cdTables(env) {
     "CREATE TABLE IF NOT EXISTS cd_lib (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, cat TEXT, name TEXT, instr TEXT, reps INTEGER, sets INTEGER, dur TEXT, target TEXT, mode TEXT, hidden INTEGER DEFAULT 0, by_email TEXT, at INTEGER)",
     "CREATE TABLE IF NOT EXISTS cd_tnote (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, text TEXT, goal TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
     "CREATE TABLE IF NOT EXISTS cd_seed (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, at INTEGER, PRIMARY KEY (sid, who, day))",
-    "CREATE TABLE IF NOT EXISTS cd_pages (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, book TEXT, pages TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
+    "CREATE TABLE IF NOT EXISTS cd_pages (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, book TEXT, pages TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
+    "CREATE TABLE IF NOT EXISTS cd_read (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
   ];
   for (const s of q) await env.DB.prepare(s).run();
 }
@@ -25584,12 +25585,13 @@ async function cdSeedFor(env, sid, day) {
     const c = await cdCourse(env, sid, day);
     if (!c.on || c.skey !== "BASIC") return;
     const p = await env.DB.prepare("SELECT child_name FROM cd_person WHERE sid = ?").bind(sid).first();
-    await cdSeed(env, sid, day, c, p && p.child_name ? "c" : "p");
+    await cdSeed(env, sid, day, c, "p");
+    if (p && p.child_name) await cdSeed(env, sid, day, c, "c");
   } catch (e) {
   }
 }
 __name(cdSeedFor, "cdSeedFor");
-var CD_BOOKS = { basic: { t: "Ksi\u0105\u017Ceczka Basic", sys: ["BASIC"] }, u1: { t: "Ksi\u0105\u017Ceczka U1 + U1K", sys: ["U1", "U1K"] }, fix: { t: "Ksi\u0105\u017Ceczka FIX + K1", sys: ["FIX"] } };
+var CD_BOOKS = { basic: { t: "Ksi\u0105\u017Ceczka Basic", sys: ["BASIC"] }, u1: { t: "Ksi\u0105\u017Ceczka U1 + U1K", sys: ["U1", "U1K"] }, fix: { t: "Ksi\u0105\u017Ceczka FIX + K1", sys: ["FIX", "K1"] } };
 var cdBookKey = /* @__PURE__ */ __name((id) => "materialy/ksiazeczki/" + id + ".pdf", "cdBookKey");
 async function cdBooks(env) {
   const out = [];
@@ -25606,17 +25608,24 @@ async function cdBooks(env) {
 }
 __name(cdBooks, "cdBooks");
 var cdPagesOk = /* @__PURE__ */ __name((t) => String(t || "").replace(/\s+/g, "").replace(/[^0-9,\-]/g, "").slice(0, 200), "cdPagesOk");
-var CD_STAGES = { "BASIC-A": "BASIC \xB7 bez g\u0142osu (po zaj\u0119ciach kursant pisze)", "BASIC-B": "BASIC \xB7 d\u017Awi\u0119ki, sylaby, pierwsze s\u0142owa", U1: "U1", U1K: "U1K", FIX: "FIX", FULL1: "FULL 1", FULL2: "FULL 2", FULL3: "FULL 3" };
+var CD_STAGES = { "BASIC-A": "BASIC \xB7 bez g\u0142osu (po zaj\u0119ciach kursant pisze)", "BASIC-B": "BASIC \xB7 d\u017Awi\u0119ki, sylaby, pierwsze s\u0142owa", U1: "U1", U1K: "U1K", FIX: "FIX", K1: "K1", K2: "K2", FULL: "FULL", FULLA: "FULL A", FULLB: "FULL B", FULLC: "FULL C" };
+var CD_STAGE_OLD = { FULL1: "K1", FULL2: "K2", FULL3: "FULL" };
 function cdSysKey(sys, no) {
-  const x = String(sys || "").toUpperCase().replace(/\s+/g, "");
-  if (!x || x === "?" || /^(BASIC|UTR|PODST|REFRESH)/.test(x) || no === 1) return "BASIC";
-  if (/^FULL\s*3|^FULL3/.test(x)) return "FULL3";
-  if (/^FULL2/.test(x)) return "FULL2";
-  if (/^FULL/.test(x)) return "FULL1";
+  if (no === 1) return "BASIC";
+  const x = String(sys || "").toUpperCase().replace(/REFRESH|KONTYNUACJA|KURS|SYSTEM|[\s·\-–_()]+/g, "");
+  if (/^FULL1$/.test(x)) return "K1";
+  if (/^FULL2$/.test(x)) return "K2";
+  if (/^FULL3$/.test(x)) return "FULL";
+  if (/^K1/.test(x)) return "K1";
+  if (/^K2/.test(x)) return "K2";
+  if (/^FULLA/.test(x)) return "FULLA";
+  if (/^FULLB/.test(x)) return "FULLB";
+  if (/^FULLC/.test(x)) return "FULLC";
+  if (/^FULL/.test(x)) return "FULL";
   if (/^U1K/.test(x)) return "U1K";
   if (/^U1/.test(x)) return "U1";
   if (/^FIX/.test(x)) return "FIX";
-  return x.slice(0, 8);
+  return "BASIC";
 }
 __name(cdSysKey, "cdSysKey");
 async function cdCourse(env, sid, day) {
@@ -25627,7 +25636,7 @@ async function cdCourse(env, sid, day) {
       const i = ds.indexOf(day);
       if (i >= 0) {
         const pv = k > 0 ? CS[k - 1] : null;
-        return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "", skey: cdSysKey(c.m_sys || c.sys, c.no), src: c.dates_src || "", prev: pv ? { dates: pv.ds, sys: pv.c.m_sys || pv.c.sys || "" } : null };
+        return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "", skey: cdSysKey(c.m_sys || c.sys, c.no), first: c.no === 1 && !/refresh|kontynu/i.test(String(c.kind || "") + " " + String(c.m_sys || c.sys || "")), src: c.dates_src || "", prev: pv ? { dates: pv.ds, sys: pv.c.m_sys || pv.c.sys || "" } : null };
       }
     }
     let last = null;
@@ -25664,7 +25673,7 @@ async function cdHash(sid, pin) {
 __name(cdHash, "cdHash");
 function cdDefStage(c) {
   if (!c || !c.on) return (c && c.last && cdSysKey(c.last.sys)) === "BASIC" ? "BASIC-B" : c && c.last ? cdSysKey(c.last.sys) : "BASIC-B";
-  return c.skey === "BASIC" ? "BASIC-A" : c.skey;
+  return c.skey === "BASIC" ? c.first ? "BASIC-A" : "BASIC-B" : c.skey;
 }
 __name(cdDefStage, "cdDefStage");
 async function cdStageFor(env, sid, w, day, c) {
@@ -25750,9 +25759,13 @@ async function handleCd(request, env, url) {
     const whoOk = /* @__PURE__ */ __name((w) => w === "p" || w === "c" && hasChild, "whoOk");
     if (P === "/cd/me" && request.method === "GET") {
       const only = gp("who") === "c" && hasChild ? ["c"] : hasChild ? ["p", "c"] : ["p"], course = await cdCourse(env, sid2, day);
-      await cdSeed(env, sid2, day, course, hasChild ? "c" : "p");
+      await cdSeed(env, sid2, day, course, "p");
+      if (hasChild) await cdSeed(env, sid2, day, course, "c");
       const D = await cdLoad(env, sid2, day, only);
-      for (const w of only) if (!D[w].stage || !CD_STAGES[D[w].stage]) D[w].stage = await cdStageFor(env, sid2, w, day, course);
+      for (const w of only) {
+        if (CD_STAGE_OLD[D[w].stage]) D[w].stage = CD_STAGE_OLD[D[w].stage];
+        if (!D[w].stage || !CD_STAGES[D[w].stage]) D[w].stage = await cdStageFor(env, sid2, w, day, course);
+      }
       if (only.length === 1 && only[0] === "c") delete D.p;
       let name = "";
       try {
@@ -25837,13 +25850,109 @@ async function handleCd(request, env, url) {
     const L = CD_LIB0.map((x, i) => ({ id: "s" + i, kind: x[0], cat: x[1], name: x[2], instr: x[3], mode: x[4] || "" })).concat(((await env.DB.prepare("SELECT * FROM cd_lib WHERE COALESCE(hidden, 0) = 0 ORDER BY id").all()).results || []).map((r) => Object.assign(r, { own: 1 })));
     return json({ ok: true, cats: CD_CATS, lib: L });
   }
+  if (P === "/cd/admin/unread" && request.method === "GET") {
+    const nd = Math.min(120, Math.max(1, Number(gp("days")) || 30)), since = new Date(Date.now() - nd * 864e5).toISOString().slice(0, 10), out = [];
+    const rows = (await env.DB.prepare("SELECT e.sid, e.who, e.day, e.data, e.at FROM cd_entry e LEFT JOIN cd_read r ON r.sid = e.sid AND r.who = e.who AND r.day = e.day WHERE e.day >= ? AND r.sid IS NULL ORDER BY e.day DESC, e.at DESC LIMIT 400").bind(since).all()).results || [];
+    for (const r of rows) {
+      let E = {};
+      try {
+        E = JSON.parse(r.data || "{}");
+      } catch (e) {
+      }
+      const txt = [];
+      for (const k of Object.keys(E)) {
+        const v = E[k];
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          if (typeof v.a === "string" && v.a.trim()) txt.push(v.a.trim());
+          else if (!("a" in v) && !("none" in v)) Object.values(v).forEach((x) => {
+            if (typeof x === "string" && x.trim()) txt.push(x.trim());
+          });
+        }
+      }
+      if (typeof E.topic === "string" && E.topic.trim()) txt.unshift("\u{1F5E3} " + E.topic.trim());
+      const hard = Array.isArray(E.sethard) ? E.sethard : [], sets = Number(E.sets) || 0;
+      if (!txt.length && !sets && !hard.length && !(Array.isArray(E.why) && E.why.length)) continue;
+      out.push({ sid: r.sid, who: r.who, day: r.day, at: r.at || 0, sets, part: (Array.isArray(E.setlog) ? E.setlog.slice(0, sets) : []).filter((q) => q === "part").length, hard, ask: !!(E.setask && E.setask.a) || !!(typeof E.topic === "string" && E.topic.trim()), text: txt.join(" \xB7 ").slice(0, 260) });
+    }
+    const ids = [...new Set(out.map((o) => o.sid))], NM = {}, CH = {};
+    if (ids.length) {
+      for (const r of (await env.DB.prepare("SELECT sid, child_name FROM cd_person WHERE child_name IS NOT NULL AND child_name <> ''").all()).results || []) CH[r.sid] = r.child_name;
+      try {
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          for (const u of (await pg.query("SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name FROM users WHERE id::text = ANY($1::text[])", [ids.filter((x) => /^[0-9a-f-]{8,40}$/i.test(x))])).rows) NM[u.id] = u.name;
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      } catch (e) {
+      }
+    }
+    out.forEach((o) => {
+      o.name = NM[o.sid] || "";
+      o.child = CH[o.sid] || null;
+    });
+    return json({ ok: true, list: out });
+  }
+  if (P === "/cd/admin/read" && request.method === "POST") {
+    const s2 = String(body.sid || gp("sid") || "").slice(0, 60), w = body.who === "c" ? "c" : "p", d = String(body.day || "");
+    if (!s2 || !cdIsDay(d)) return json({ error: "Brak wpisu" }, 400);
+    await env.DB.prepare("INSERT OR REPLACE INTO cd_read (sid, who, day, by_email, at) VALUES (?, ?, ?, ?, ?)").bind(s2, w, d, String(who.email || ""), Math.floor(Date.now() / 1e3)).run();
+    return json({ ok: true });
+  }
+  if (P === "/cd/admin/list" && request.method === "GET") {
+    const nd = Math.min(120, Math.max(1, Number(gp("days")) || 21)), since = new Date(Date.now() - nd * 864e5).toISOString().slice(0, 10), M = {};
+    const S = /* @__PURE__ */ __name((k) => M[k] = M[k] || { sid: k, entries: 0, last_day: "", last_at: 0, items: 0, done: 0, help: 0, child: null, whos: {} }, "S");
+    for (const r of (await env.DB.prepare("SELECT sid, who, day, at FROM cd_entry WHERE day >= ? ORDER BY at DESC LIMIT 5000").bind(since).all()).results || []) {
+      const o = S(r.sid);
+      o.entries++;
+      o.whos[r.who] = 1;
+      if (r.day > o.last_day) o.last_day = r.day;
+      if ((r.at || 0) > o.last_at) o.last_at = r.at || 0;
+    }
+    for (const r of (await env.DB.prepare("SELECT sid, COUNT(*) AS n, MAX(day) AS md FROM cd_item WHERE day >= ? GROUP BY sid").bind(since).all()).results || []) {
+      const o = S(r.sid);
+      o.items = r.n;
+      o.plan_day = r.md;
+    }
+    for (const r of (await env.DB.prepare("SELECT i.sid AS sid, s.status AS st, COUNT(*) AS n, MAX(s.at) AS at FROM cd_status s JOIN cd_item i ON i.id = s.item_id WHERE i.day >= ? GROUP BY i.sid, s.status").bind(since).all()).results || []) {
+      const o = S(r.sid);
+      if (r.st === "help" || r.st === "talk" || r.st === "stop") o.help += r.n;
+      else if (r.st === "done" || r.st === "part") o.done += r.n;
+      if ((r.at || 0) > o.last_at) o.last_at = r.at || 0;
+    }
+    const ids = Object.keys(M);
+    if (ids.length) {
+      for (const r of (await env.DB.prepare("SELECT sid, child_name FROM cd_person WHERE child_name IS NOT NULL AND child_name <> ''").all()).results || []) if (M[r.sid]) M[r.sid].child = r.child_name;
+      try {
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          for (const u of (await pg.query("SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name FROM users WHERE id::text = ANY($1::text[])", [ids.filter((x) => /^[0-9a-f-]{8,40}$/i.test(x))])).rows) if (M[u.id]) M[u.id].name = u.name;
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+      } catch (e) {
+      }
+    }
+    const today2 = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), L = Object.values(M).map((o) => Object.assign(o, { whos: Object.keys(o.whos), on_course: !!(o.plan_day && o.plan_day >= today2) })).sort((a, b) => (b.last_at || 0) - (a.last_at || 0));
+    return json({ ok: true, days: nd, since, list: L });
+  }
   if (!sid) return json({ error: "Brak kursanta" }, 400);
   if (P === "/cd/admin" && request.method === "GET") {
     const person = await env.DB.prepare("SELECT child_name, child_birth, pin_hash FROM cd_person WHERE sid = ?").bind(sid).first(), hasChild = !!(person && person.child_name);
     const course = await cdCourse(env, sid, day), W = hasChild ? ["p", "c"] : ["p"];
-    await cdSeed(env, sid, day, course, hasChild ? "c" : "p");
+    await cdSeed(env, sid, day, course, "p");
+    if (hasChild) await cdSeed(env, sid, day, course, "c");
     const D = await cdLoad(env, sid, day, W);
     for (const w of W) {
+      if (CD_STAGE_OLD[D[w].stage]) D[w].stage = CD_STAGE_OLD[D[w].stage];
       if (!D[w].stage || !CD_STAGES[D[w].stage]) D[w].stage = await cdStageFor(env, sid, w, day, course);
       const t = await env.DB.prepare("SELECT text, goal, by_email, at FROM cd_tnote WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
       D[w].tnote = t || null;
