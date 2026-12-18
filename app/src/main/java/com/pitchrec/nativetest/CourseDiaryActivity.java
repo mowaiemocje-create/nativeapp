@@ -49,7 +49,8 @@ public class CourseDiaryActivity extends Activity {
             }
         });
         String t = getIntent().getStringExtra("token"), e = getIntent().getStringExtra("email");
-        String h = t != null && e != null ? "#t=" + android.net.Uri.encode(t) + "&e=" + android.net.Uri.encode(e) + "&s=new" : "";
+        String lg = L.lang(); // 🌍 dziennik w języku wybranym w aplikacji
+        String h = t != null && e != null ? "#t=" + android.net.Uri.encode(t) + "&e=" + android.net.Uri.encode(e) + "&s=new&l=" + lg : "#l=" + lg;
         web.loadUrl(base + h);
     }
 
