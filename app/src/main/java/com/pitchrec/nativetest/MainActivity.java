@@ -1042,8 +1042,9 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 c.addView(b);
                 c.addView(Ui.spacer(this, 8));
                 c.addView(Ui.text(this, L.t("Podczas kursu stacjonarnego wypełniasz dziennik kursu (przycisk powyżej). Zwykły dziennik wróci po kursie."), 14f, R.color.pr_muted));
-                String key = "cd_auto_" + j.optString("day", "");
-                if (!prefs().getBoolean(key, false)) { prefs().edit().putBoolean(key, true).apply(); openCourseDiary(); }
+                prefs().edit().putBoolean("cd_auto_" + j.optString("day", ""), true).apply();
+                /* 📔 wejście w zakładkę Dziennik w dniu kursu od razu otwiera dziennik kursu; po powrocie z niego zostaje przycisk (bez pętli) */
+                if (System.currentTimeMillis() - cdBackAt > 4000) openCourseDiary();
                 return;
             }
             c.addView(b);
@@ -1071,7 +1072,9 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         });
     }
 
+    private long cdBackAt = 0; private boolean cdInDiary = false;
     private void openCourseDiary() {
+        cdInDiary = true;
         android.content.Intent i = new android.content.Intent(this, CourseDiaryActivity.class);
         i.putExtra("token", nsToken());
         i.putExtra("email", nsEmail());
@@ -4116,6 +4119,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         LiveAudioData.full = Access.full(this);
         Translator.ensureRunning(this); // 📥 tryb tłumacza (konto trenera)
         if (isLoggedIn()) { Fx.saCheck(this, false, null); Fx.scCheckMine(this, false, null); } // 🪞 samoocena · 🗺 zgoda na mapę odwagi
+        if (cdInDiary) { cdInDiary = false; cdBackAt = System.currentTimeMillis(); }
         if (isLoggedIn()) courseDiaryAuto(); // 📔 w dniu kursu dziennik kursu otwiera się sam (raz dziennie), niezależnie od zakładki
         refreshLock(); CatLimits.fetch(MainActivity.this, null); // 🚦 limity kategorii · 🔒 przerwa w treningu (trener wstrzymał aplikację)
         if (!badges.isEmpty()) { updateBadges(); TrainerWatch.check(this, null); }
