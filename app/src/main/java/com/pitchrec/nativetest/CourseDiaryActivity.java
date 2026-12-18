@@ -36,6 +36,20 @@ public class CourseDiaryActivity extends Activity {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);   // tryb dziecka i logowanie zapamietane na stronie
+        s.setMediaPlaybackRequiresUserGesture(false);   // 🎧 mały odtwarzacz YouTube w dzienniku
+        final FrameLayout rootF = root;
+        web.setWebChromeClient(new android.webkit.WebChromeClient() {   // pełny ekran filmu z odtwarzacza
+            android.view.View full; CustomViewCallback cb;
+            @Override public void onShowCustomView(android.view.View v, CustomViewCallback c) {
+                if (full != null) { c.onCustomViewHidden(); return; }
+                full = v; cb = c; v.setBackgroundColor(0xFF000000);
+                rootF.addView(v, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            @Override public void onHideCustomView() {
+                if (full == null) return; rootF.removeView(full); full = null;
+                if (cb != null) { try { cb.onCustomViewHidden(); } catch (Exception e) { } cb = null; }
+            }
+        });
         final String base = Fx.WORKER + "/dziennik/";
         web.setWebViewClient(new WebViewClient() {
             @Override
