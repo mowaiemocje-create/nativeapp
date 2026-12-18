@@ -16874,6 +16874,24 @@ function csBuildCourses(periods, acc, ML, uid) {
     } else G.push({ created: p.created, from: p.from, to: p.to, cats: p.cats, label: p.label || "", tid: p.tid || "", periods: [p] });
   }
   if (!G.length) return [];
+  {
+    const byC = {};
+    G.forEach((g) => (byC[g.created] = byC[g.created] || []).push(g));
+    const used = new Set(G.map((g) => g.created));
+    for (const k of Object.keys(byC)) {
+      const L = byC[k];
+      if (L.length < 2) continue;
+      const st = /* @__PURE__ */ __name((g) => g.periods[0].date || g.from, "st");
+      L.sort((a, b2) => Math.abs(csDiff(k, st(a))) - Math.abs(csDiff(k, st(b2))));
+      for (const g of L.slice(1)) {
+        let nk = st(g);
+        while (used.has(nk)) nk = csShift(nk, 1);
+        used.add(nk);
+        g.created = nk;
+        g.key_moved = k;
+      }
+    }
+  }
   const b = G[0], merge = /* @__PURE__ */ __name((g) => {
     b.periods.push(...g.periods);
     b.to = g.to;
@@ -25531,7 +25549,7 @@ var CD_LIB0 = [
 var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
 var CD_SET0 = [
   [1, "A", "Napinanie z ta\u015Bm\u0105 (Jacobson)", "Napinanie i rozlu\u017Anianie z ta\u015Bm\u0105, d\u0142o\u0144 na udzie (kotwica).", "", 0],
-  [1, "B", "Skanowanie cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "", 0],
+  [1, "B", "Skanowanie cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "https://youtube.com/playlist?list=PL2dR-L8izDaF8KiYo8ubKiTum3hPjG_LO", 0],
   [1, "C", "Wydychanie samog\u0142osek leniwych \u2014 3 pozycje", "Na siedz\u0105co, na stoj\u0105co i w ruchu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 0],
   [1, "C", "Nagraj samog\u0142oski i wy\u015Blij w aplikacji", "Nagraj seri\u0119 samog\u0142osek i wy\u015Blij nagranie trenerowi przez aplikacj\u0119.", "", 0, "sam"],
   [1, "D", "Samog\u0142oski z rezonansem i intonacj\u0105", "Trzy fazy: leniwa \u2192 rezonans \u2192 wyciszenie; intonacja w g\xF3r\u0119, w d\xF3\u0142 i p\u0142asko.", "", 0],
@@ -25660,7 +25678,7 @@ async function cdLoad(env, sid, day, whoList) {
     const E = await env.DB.prepare("SELECT data, at FROM cd_entry WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
     const S = await env.DB.prepare("SELECT stage FROM cd_stage WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
     const mine = items.filter((x) => x.who === w || x.who === "pc"), PG = await env.DB.prepare("SELECT book, pages FROM cd_pages WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
-    out[w] = { stage: S ? S.stage : null, pages: PG && PG.pages ? { book: PG.book, pages: PG.pages, title: (CD_BOOKS[PG.book] || {}).t || PG.book } : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null };
+    out[w] = { stage: S ? S.stage : null, pages: PG && PG.pages ? { book: PG.book, pages: PG.pages, title: (CD_BOOKS[PG.book] || {}).t || PG.book } : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null, read_at: (await env.DB.prepare("SELECT at FROM cd_read WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first().catch(() => null) || {}).at || null };
     if (w === "p") out.p.partner = items.filter((x) => x.who === "c" && x.partner).map((x) => ({ id: x.id, name: x.name, partner: x.partner, st: (st[x.id] || {}).c || null }));
   }
   return out;
@@ -25804,6 +25822,7 @@ async function handleCd(request, env, url) {
       if (!whoOk(w)) return json({ error: "Brak dost\u0119pu" }, 403);
       const data = JSON.stringify(body.data || {});
       if (data.length > 2e4) return json({ error: "Za d\u0142ugi wpis" }, 400);
+      if (await env.DB.prepare("SELECT 1 AS x FROM cd_read WHERE sid = ? AND who = ? AND day = ?").bind(sid2, w, day).first().catch(() => null)) return json({ error: "Trener ju\u017C przeczyta\u0142 ten wpis \u2014 nie mo\u017Cna go zmieni\u0107" }, 409);
       await env.DB.prepare("INSERT INTO cd_entry (sid, who, day, data, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sid, who, day) DO UPDATE SET data = excluded.data, at = excluded.at").bind(sid2, w, day, data, now).run();
       return json({ ok: true, at: now });
     }
