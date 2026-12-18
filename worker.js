@@ -5664,7 +5664,7 @@ var defaults = import_lib.default.defaults;
 var CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, X-NS-Auth, X-NS-Email, Email, X-Requested-With, X-NS-Server"
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, X-NS-Auth, X-NS-Email, Email, X-Requested-With, X-NS-Server, X-Device"
 };
 var worker_default = {
   async fetch(request, env, ctx) {
@@ -5676,6 +5676,10 @@ var worker_default = {
     const url = new URL(request.url);
     SPEED_ENV = env;
     SPEED_CTX = ctx || null;
+    if (url.hostname === "ns.nowamowa.com" || url.hostname === "nsapp.nowamowa.com") return nsFrontGate(request, env, ctx, url);
+    if (/(^|\.)nowamowa\.com$/i.test(url.hostname) && !/^ask\./i.test(url.hostname)) return fetch(request);
+    devNote(request, url);
+    if (url.pathname.startsWith("/dev/")) return handleDev(request, env, ctx, url);
     if (/^ask\./i.test(url.hostname)) {
       const m = url.pathname.match(/^\/(pl|sk|cs|cz|en)\/?$/i);
       if (url.pathname === "/" || m) {
@@ -9999,6 +10003,8 @@ var worker_default = {
     }));
     ctx.waitUntil(svfRetryTick(env).catch(() => {
     }));
+    ctx.waitUntil(nsStoriesPrivateTick(env).catch(() => {
+    }));
     ctx.waitUntil(rdTick(env).catch(() => {
     }));
     ctx.waitUntil(gcalAllDayFix(env).catch(() => {
@@ -10084,6 +10090,7 @@ async function handleNsProxy(request, url, env) {
   });
   forwardHeaders["Origin"] = base;
   forwardHeaders["Referer"] = base + "/front/index.html";
+  forwardHeaders["X-NM-Proxy"] = "1";
   const init = { method: request.method, headers: forwardHeaders };
   if (!["GET", "HEAD"].includes(request.method)) {
     init.body = await request.text();
@@ -12228,6 +12235,511 @@ async function handleDiscDelete(request, env) {
 __name(handleDiscDelete, "handleDiscDelete");
 __name2(handleDiscDelete, "handleDiscDelete");
 async function contactAuth(env, nsToken, nsEmail, nsServer) {
+  const w = await contactAuthBase(env, nsToken, nsEmail, nsServer);
+  if (!w || w.forbidden) return w;
+  try {
+    if (await devGate(env, nsToken, w) === "block") return { forbidden: true, device: true };
+  } catch (e) {
+  }
+  return w;
+}
+__name(contactAuth, "contactAuth");
+var DEV_HDR = /* @__PURE__ */ new Map();
+var DEV_CACHE = /* @__PURE__ */ new Map();
+var DEV_ENF = { v: null, at: 0 };
+function devNote(request, url) {
+  try {
+    const tk = url.searchParams.get("ns_token") || request.headers.get("X-NS-Auth") || "";
+    if (!tk) return;
+    DEV_HDR.set(tk, { k: String(request.headers.get("X-Device") || "").slice(0, 200), ua: String(request.headers.get("User-Agent") || "").slice(0, 300), ip: request.headers.get("CF-Connecting-IP") || "", city: request.cf && request.cf.city || "", country: request.cf && request.cf.country || "", path: url.pathname });
+    if (DEV_HDR.size > 800) DEV_HDR.delete(DEV_HDR.keys().next().value);
+  } catch (e) {
+  }
+}
+__name(devNote, "devNote");
+async function devTables(env) {
+  if (globalThis.__DEV_T) return;
+  globalThis.__DEV_T = 1;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS trusted_dev (hash TEXT NOT NULL, email TEXT NOT NULL, id TEXT NOT NULL, name TEXT, ua TEXT, ip TEXT, place TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER, approved_at INTEGER, approved_by TEXT, how TEXT, last_at INTEGER, code_hash TEXT, code_exp INTEGER, code_tries INTEGER DEFAULT 0, code_sent INTEGER, code_day TEXT, code_n INTEGER DEFAULT 0, PRIMARY KEY (hash, email))").run();
+  for (const c of ["pii_until INTEGER", "pii_hash TEXT", "pii_exp INTEGER", "pii_tries INTEGER DEFAULT 0", "pii_sent INTEGER", "pii_day TEXT", "pii_n INTEGER DEFAULT 0"]) {
+    try {
+      await env.DB.prepare("ALTER TABLE trusted_dev ADD COLUMN " + c).run();
+    } catch (e) {
+    }
+  }
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS dev_nokey (email TEXT NOT NULL, ua TEXT NOT NULL, path TEXT, n INTEGER DEFAULT 0, last_at INTEGER, PRIMARY KEY (email, ua))").run();
+}
+__name(devTables, "devTables");
+function escHtmlW(x) {
+  return String(x == null ? "" : x).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+__name(escHtmlW, "escHtmlW");
+async function devSha(x) {
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(x))))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(devSha, "devSha");
+async function devEnforce(env) {
+  if (DEV_ENF.v != null && Date.now() - DEV_ENF.at < 3e4) return DEV_ENF.v;
+  let v = false;
+  try {
+    v = await appSettingGet(env, "dev_enforce") === "1";
+  } catch (e) {
+  }
+  DEV_ENF = { v, at: Date.now() };
+  return v;
+}
+__name(devEnforce, "devEnforce");
+function devUaName(ua) {
+  ua = String(ua || "");
+  const b = /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : /okhttp|Dalvik/i.test(ua) ? "aplikacja Android" : "przegl\u0105darka";
+  const o = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X|Macintosh/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : "";
+  return b + (o ? " \xB7 " + o : "");
+}
+__name(devUaName, "devUaName");
+async function devRow(env, hash, email, info, create) {
+  const ck = hash + "|" + email, c = DEV_CACHE.get(ck);
+  if (c && Date.now() - c.at < 6e4) return c.r;
+  await devTables(env);
+  let r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(hash, email).first();
+  if (!r && create) {
+    const id = crypto.randomUUID().slice(0, 8), now = Math.floor(Date.now() / 1e3), place = [info.city, info.country].filter(Boolean).join(", ");
+    await env.DB.prepare("INSERT OR IGNORE INTO trusted_dev (hash, email, id, name, ua, ip, place, status, created_at, last_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)").bind(hash, email, id, devUaName(info.ua), info.ua || "", info.ip || "", place, now, now).run();
+    r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(hash, email).first();
+  }
+  if (r) DEV_CACHE.set(ck, { r, at: Date.now() });
+  if (DEV_CACHE.size > 500) DEV_CACHE.delete(DEV_CACHE.keys().next().value);
+  return r;
+}
+__name(devRow, "devRow");
+async function devGate(env, nsToken, who) {
+  const info = DEV_HDR.get(nsToken) || {}, enf = await devEnforce(env), em = String(who.email || "").toLowerCase(), now = Math.floor(Date.now() / 1e3);
+  if (!info.k) {
+    const nk = em + "|" + (info.ua || ""), t0 = DEV_CACHE.get("nk|" + nk);
+    if (t0 && Date.now() - t0.at < 6e5) return enf ? "block" : "trial";
+    DEV_CACHE.set("nk|" + nk, { at: Date.now() });
+    try {
+      await devTables(env);
+      await env.DB.prepare("INSERT INTO dev_nokey (email, ua, path, n, last_at) VALUES (?,?,?,1,?) ON CONFLICT(email, ua) DO UPDATE SET n = n + 1, path = excluded.path, last_at = excluded.last_at").bind(em, devUaName(info.ua) + " | " + String(info.ua || "").slice(0, 120), info.path || "", now).run();
+    } catch (e) {
+    }
+    return enf ? "block" : "trial";
+  }
+  const r = await devRow(env, await devSha(info.k), em, info, true);
+  if (!r) return enf ? "block" : "trial";
+  if (r.status === "ok") {
+    if (now - (r.last_at || 0) > 600) {
+      try {
+        await env.DB.prepare("UPDATE trusted_dev SET last_at = ?, ip = ? WHERE hash = ? AND email = ?").bind(now, info.ip || r.ip || "", r.hash, em).run();
+        r.last_at = now;
+      } catch (e) {
+      }
+    }
+    if (now - (r.last_at || now) > 90 * 86400) return enf ? "block" : "trial";
+    return "ok";
+  }
+  return enf ? "block" : "trial";
+}
+__name(devGate, "devGate");
+async function handleDev(request, env, ctx, url) {
+  const P = url.pathname, body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+  const w = await contactAuthBase(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+  if (!w) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+  if (w.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+  await devTables(env);
+  const info = DEV_HDR.get(url.searchParams.get("ns_token")) || {}, em = w.email, now = Math.floor(Date.now() / 1e3), enf = await devEnforce(env);
+  const mine = info.k ? await devRow(env, await devSha(info.k), em, info, true) : null, myOk = !!(mine && mine.status === "ok");
+  const drop = /* @__PURE__ */ __name((hash, email) => DEV_CACHE.delete(hash + "|" + email), "drop");
+  const view = /* @__PURE__ */ __name((r) => ({ id: r.id, email: r.email, name: r.name, ua: r.ua, place: r.place, ip: r.ip, status: r.status, created_at: r.created_at, approved_at: r.approved_at, approved_by: r.approved_by, how: r.how, last_at: r.last_at }), "view");
+  if (P === "/dev/status") {
+    const pend = w.admin ? (await env.DB.prepare("SELECT COUNT(*) AS n FROM trusted_dev WHERE status = 'pending'").first() || {}).n || 0 : 0;
+    return json({ ok: true, enforce: enf, admin: w.admin, email: em, status: !info.k ? "nokey" : mine ? mine.status : "unknown", device: mine ? view(mine) : null, pending: pend, rescue: w.admin && !!env.DEVICE_RESCUE_CODE, pii_until: mine && (mine.pii_until || 0) > now ? mine.pii_until : 0 });
+  }
+  if (!info.k || !mine) return json({ error: "Brak klucza urz\u0105dzenia \u2014 od\u015Bwie\u017C panel" }, 400);
+  if (P === "/dev/code/send" && request.method === "POST") {
+    if (myOk) return json({ ok: true, already: true });
+    const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), nDay = mine.code_day === day ? mine.code_n || 0 : 0;
+    if (mine.code_sent && now - mine.code_sent < 60) return json({ error: "Kod ju\u017C wys\u0142any \u2014 odczekaj minut\u0119" }, 429);
+    if (nDay >= 5) return json({ error: "Za du\u017Co kod\xF3w dzi\u015B \u2014 popro\u015B admina o zatwierdzenie urz\u0105dzenia" }, 429);
+    const code = String(1e5 + crypto.getRandomValues(new Uint32Array(1))[0] % 9e5), account = await appSettingGet(env, "google_account") || "";
+    const html = '<div style="font-family:Arial,sans-serif;font-size:15px;color:#222"><p>Kod weryfikacji nowego urz\u0105dzenia w panelu Nowa Mowa:</p><p style="font-size:30px;font-weight:bold;letter-spacing:6px">' + code + "</p><p>Urz\u0105dzenie: <b>" + escHtmlW(mine.name || "") + "</b>" + (mine.place ? " \xB7 " + escHtmlW(mine.place) : "") + '<br>Kod jest wa\u017Cny 10 minut.</p><p style="color:#B3261E">Je\u015Bli to nie Ty logujesz si\u0119 do panelu \u2014 nie wpisuj kodu i od razu zmie\u0144 has\u0142o.</p></div>';
+    const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: em, subject: "Kod weryfikacji urz\u0105dzenia: " + code, html }));
+    if (!sres || !sres.ok) return json({ error: "Nie uda\u0142o si\u0119 wys\u0142a\u0107 maila: " + (sres && sres.error || "?") }, 502);
+    await env.DB.prepare("UPDATE trusted_dev SET code_hash = ?, code_exp = ?, code_tries = 0, code_sent = ?, code_day = ?, code_n = ? WHERE hash = ? AND email = ?").bind(await devSha(mine.hash + "|" + code), now + 600, now, day, nDay + 1, mine.hash, em).run();
+    drop(mine.hash, em);
+    await auditLog(env, ctx, request, w, "\u{1F510} kod urz\u0105dzenia wys\u0142any", "urz\u0105dzenie:" + mine.id, mine.name || "");
+    return json({ ok: true, to: em.replace(/^(.).*?(@.*)$/, "$1\u2022\u2022\u2022$2") });
+  }
+  if (P === "/dev/code/verify" && request.method === "POST") {
+    const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(mine.hash, em).first();
+    if (!r || !r.code_hash || now > (r.code_exp || 0)) return json({ error: "Kod wygas\u0142 \u2014 wy\u015Blij nowy" }, 400);
+    if ((r.code_tries || 0) >= 5) return json({ error: "Za du\u017Co pr\xF3b \u2014 wy\u015Blij nowy kod" }, 429);
+    if (await devSha(r.hash + "|" + String(body.code || "").replace(/\D/g, "")) !== r.code_hash) {
+      await env.DB.prepare("UPDATE trusted_dev SET code_tries = COALESCE(code_tries, 0) + 1 WHERE hash = ? AND email = ?").bind(r.hash, em).run();
+      return json({ error: "Z\u0142y kod" }, 400);
+    }
+    await env.DB.prepare("UPDATE trusted_dev SET status = 'ok', approved_at = ?, approved_by = ?, how = 'kod z maila', code_hash = NULL, last_at = ? WHERE hash = ? AND email = ?").bind(now, em, now, r.hash, em).run();
+    drop(r.hash, em);
+    await auditLog(env, ctx, request, w, "\u{1F510} urz\u0105dzenie zweryfikowane (kod z maila)", "urz\u0105dzenie:" + r.id, r.name || "");
+    return json({ ok: true });
+  }
+  if (P === "/dev/rescue" && request.method === "POST") {
+    if (!w.admin || !env.DEVICE_RESCUE_CODE) return json({ error: "Brak dost\u0119pu" }, 403);
+    if ((mine.code_tries || 0) >= 5) return json({ error: "Za du\u017Co pr\xF3b" }, 429);
+    if (String(body.code || "").trim() !== String(env.DEVICE_RESCUE_CODE)) {
+      await env.DB.prepare("UPDATE trusted_dev SET code_tries = COALESCE(code_tries, 0) + 1 WHERE hash = ? AND email = ?").bind(mine.hash, em).run();
+      drop(mine.hash, em);
+      await auditLog(env, ctx, request, w, "\u{1F510} z\u0142y kod ratunkowy", "urz\u0105dzenie:" + mine.id, "");
+      return json({ error: "Z\u0142y kod" }, 400);
+    }
+    await env.DB.prepare("UPDATE trusted_dev SET status = 'ok', approved_at = ?, approved_by = ?, how = 'kod ratunkowy', last_at = ? WHERE hash = ? AND email = ?").bind(now, em, now, mine.hash, em).run();
+    drop(mine.hash, em);
+    await auditLog(env, ctx, request, w, "\u{1F510} urz\u0105dzenie zweryfikowane (kod ratunkowy)", "urz\u0105dzenie:" + mine.id, mine.name || "");
+    return json({ ok: true });
+  }
+  if (P === "/dev/pii/send" && request.method === "POST") {
+    const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(mine.hash, em).first(), day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), nDay = r.pii_day === day ? r.pii_n || 0 : 0;
+    if (r.pii_sent && now - r.pii_sent < 45) return json({ error: "Kod ju\u017C wys\u0142any \u2014 odczekaj chwil\u0119" }, 429);
+    if (nDay >= 20) return json({ error: "Za du\u017Co kod\xF3w dzi\u015B" }, 429);
+    const code = String(1e5 + crypto.getRandomValues(new Uint32Array(1))[0] % 9e5), account = await appSettingGet(env, "google_account") || "";
+    const html = '<div style="font-family:Arial,sans-serif;font-size:15px;color:#222"><p>Kod do podgl\u0105du danych osobowych kursant\xF3w w panelu Nowa Mowa:</p><p style="font-size:30px;font-weight:bold;letter-spacing:6px">' + code + '</p><p>Wa\u017Cny 10 minut. Po wpisaniu dane b\u0119d\u0105 widoczne na tym urz\u0105dzeniu przez 15 minut.</p><p style="color:#B3261E">Je\u015Bli to nie Ty \u2014 nie wpisuj kodu i od razu zmie\u0144 has\u0142o.</p></div>';
+    const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: em, subject: "Kod do danych osobowych: " + code, html }));
+    if (!sres || !sres.ok) return json({ error: "Nie uda\u0142o si\u0119 wys\u0142a\u0107 maila: " + (sres && sres.error || "?") }, 502);
+    await env.DB.prepare("UPDATE trusted_dev SET pii_hash = ?, pii_exp = ?, pii_tries = 0, pii_sent = ?, pii_day = ?, pii_n = ? WHERE hash = ? AND email = ?").bind(await devSha(mine.hash + "|pii|" + code), now + 600, now, day, nDay + 1, mine.hash, em).run();
+    drop(mine.hash, em);
+    return json({ ok: true, to: em.replace(/^(.).*?(@.*)$/, "$1\u2022\u2022\u2022$2") });
+  }
+  if (P === "/dev/pii/verify" && request.method === "POST") {
+    const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(mine.hash, em).first();
+    if (!r.pii_hash || now > (r.pii_exp || 0)) return json({ error: "Kod wygas\u0142 \u2014 wy\u015Blij nowy" }, 400);
+    if ((r.pii_tries || 0) >= 5) return json({ error: "Za du\u017Co pr\xF3b \u2014 wy\u015Blij nowy kod" }, 429);
+    if (await devSha(r.hash + "|pii|" + String(body.code || "").replace(/\D/g, "")) !== r.pii_hash) {
+      await env.DB.prepare("UPDATE trusted_dev SET pii_tries = COALESCE(pii_tries, 0) + 1 WHERE hash = ? AND email = ?").bind(r.hash, em).run();
+      return json({ error: "Z\u0142y kod" }, 400);
+    }
+    const until = now + 900;
+    await env.DB.prepare("UPDATE trusted_dev SET pii_until = ?, pii_hash = NULL WHERE hash = ? AND email = ?").bind(until, r.hash, em).run();
+    drop(r.hash, em);
+    await auditLog(env, ctx, request, w, "\u{1F441} odblokowany podgl\u0105d danych osobowych (15 min)", "urz\u0105dzenie:" + r.id, r.name || "");
+    return json({ ok: true, until });
+  }
+  if (P === "/dev/pii/log" && request.method === "POST") {
+    if (!((mine.pii_until || 0) > now)) return json({ error: "Podgl\u0105d zablokowany" }, 403);
+    await auditLog(env, ctx, request, w, "\u{1F441} podgl\u0105d danych osobowych", "kursant:" + String(body.sid || "").slice(0, 60), String(body.what || "").slice(0, 80));
+    return json({ ok: true });
+  }
+  if (P === "/dev/pii/lock" && request.method === "POST") {
+    await env.DB.prepare("UPDATE trusted_dev SET pii_until = 0 WHERE hash = ? AND email = ?").bind(mine.hash, em).run();
+    drop(mine.hash, em);
+    return json({ ok: true });
+  }
+  if (P === "/dev/rename" && request.method === "POST") {
+    const id = String(body.id || ""), nm = String(body.name || "").trim().slice(0, 60);
+    if (!nm) return json({ error: "Podaj nazw\u0119" }, 400);
+    const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE id = ?").bind(id).first();
+    if (!r || r.email !== em && !w.admin) return json({ error: "Brak urz\u0105dzenia" }, 404);
+    await env.DB.prepare("UPDATE trusted_dev SET name = ? WHERE id = ?").bind(nm, id).run();
+    drop(r.hash, r.email);
+    return json({ ok: true });
+  }
+  if (P === "/dev/mine") {
+    const L = ((await env.DB.prepare("SELECT * FROM trusted_dev WHERE email = ? AND status <> 'revoked' ORDER BY last_at DESC").bind(em).all()).results || []).map(view);
+    return json({ ok: true, list: L, me: mine.id });
+  }
+  if (!w.admin) return json({ error: "Tylko administrator" }, 403);
+  if (enf && !myOk) return json({ error: "Zarz\u0105dzanie urz\u0105dzeniami tylko z zaufanego urz\u0105dzenia" }, 403);
+  if (P === "/dev/list") {
+    const L = ((await env.DB.prepare("SELECT * FROM trusted_dev ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'ok' THEN 1 ELSE 2 END, last_at DESC LIMIT 500").all()).results || []).map(view);
+    const NK = (await env.DB.prepare("SELECT email, ua, path, n, last_at FROM dev_nokey WHERE last_at > ? ORDER BY last_at DESC LIMIT 200").bind(now - 30 * 86400).all()).results || [];
+    let st = null;
+    try {
+      st = JSON.parse(await appSettingGet(env, "stories_off_last") || "null");
+    } catch (e) {
+    }
+    const NSG_ANY_V = await appSettingGet(env, "ns_gate_any"), NSG_LOGIN_V = await appSettingGet(env, "ns_login_last");
+    return json({ ok: true, enforce: enf, list: L, nokey: NK, me: mine.id, rescue: !!env.DEVICE_RESCUE_CODE, stories: st, ns_gate: await appSettingGet(env, "ns_gate") === "1", ns_gate_seen: Number(await appSettingGet(env, "ns_gate_seen") || 0), ns_gate_any: (() => {
+      try {
+        return JSON.parse(NSG_ANY_V || "null");
+      } catch (e) {
+        return null;
+      }
+    })(), ns_login_last: (() => {
+      try {
+        return JSON.parse(NSG_LOGIN_V || "null");
+      } catch (e) {
+        return null;
+      }
+    })() });
+  }
+  if ((P === "/dev/approve" || P === "/dev/revoke" || P === "/dev/forget") && request.method === "POST") {
+    const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE id = ?").bind(String(body.id || "")).first();
+    if (!r) return json({ error: "Brak urz\u0105dzenia" }, 404);
+    if (P === "/dev/forget") await env.DB.prepare("DELETE FROM trusted_dev WHERE id = ?").bind(r.id).run();
+    else await env.DB.prepare("UPDATE trusted_dev SET status = ?, approved_at = ?, approved_by = ?, how = ? WHERE id = ?").bind(P === "/dev/approve" ? "ok" : "revoked", now, em, P === "/dev/approve" ? "zatwierdzi\u0142 admin" : "odebrane", r.id).run();
+    drop(r.hash, r.email);
+    await auditLog(env, ctx, request, w, P === "/dev/approve" ? "\u{1F510} urz\u0105dzenie zatwierdzone" : P === "/dev/revoke" ? "\u{1F510} urz\u0105dzenie odebrane" : "\u{1F510} urz\u0105dzenie usuni\u0119te z listy", r.email, (r.name || "") + " \xB7 " + r.id);
+    return json({ ok: true });
+  }
+  if (P === "/dev/nsgate" && request.method === "POST") {
+    const on = !!body.on;
+    if (on && !myOk) return json({ error: "Najpierw zweryfikuj to urz\u0105dzenie" }, 400);
+    await appSettingSet(env, "ns_gate", on ? "1" : "0");
+    NSG_ON = { v: on, at: Date.now() };
+    await auditLog(env, ctx, request, w, on ? "\u{1F310} strona NS: tylko zaufane urz\u0105dzenia \u2014 W\u0141\u0104CZONE" : "\u{1F310} strona NS: blokada wy\u0142\u0105czona", "", "");
+    return json({ ok: true, on });
+  }
+  if (P === "/dev/stories" && request.method === "POST") {
+    const r = await nsStoriesPrivate(env);
+    await auditLog(env, ctx, request, w, "\u{1F648} Moja historia / Moja Nowa Mowa \u2014 wy\u0142\u0105czone publiczne", "", JSON.stringify(r).slice(0, 200));
+    return json(Object.assign({ ok: true }, r));
+  }
+  if (P === "/dev/enforce" && request.method === "POST") {
+    const on = !!body.on;
+    if (on && !myOk) return json({ error: "Najpierw zweryfikuj to urz\u0105dzenie \u2014 inaczej zablokujesz sam siebie" }, 400);
+    await appSettingSet(env, "dev_enforce", on ? "1" : "0");
+    DEV_ENF = { v: on, at: Date.now() };
+    await auditLog(env, ctx, request, w, on ? "\u{1F510} BLOKADA urz\u0105dze\u0144 W\u0141\u0104CZONA" : "\u{1F510} blokada urz\u0105dze\u0144 wy\u0142\u0105czona (tryb pr\xF3bny)", "", "");
+    return json({ ok: true, enforce: on });
+  }
+  return json({ error: "Nie znaleziono" }, 404);
+}
+__name(handleDev, "handleDev");
+var NSG_ON = { v: null, at: 0 };
+async function nsGateOn(env) {
+  if (NSG_ON.v != null && Date.now() - NSG_ON.at < 3e4) return NSG_ON.v;
+  let v = false;
+  try {
+    v = await appSettingGet(env, "ns_gate") === "1";
+  } catch (e) {
+  }
+  NSG_ON = { v, at: Date.now() };
+  return v;
+}
+__name(nsGateOn, "nsGateOn");
+function nsgCookie(request) {
+  const m = String(request.headers.get("Cookie") || "").match(/(?:^|;\s*)nm_ns_dev=([A-Za-z0-9_-]{30,80})/);
+  return m ? m[1] : "";
+}
+__name(nsgCookie, "nsgCookie");
+function nsgNewKey() {
+  const a = new Uint8Array(32);
+  crypto.getRandomValues(a);
+  return btoa(String.fromCharCode(...a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+__name(nsgNewKey, "nsgNewKey");
+function nsgHtml(key, msg, pre) {
+  const h = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" };
+  const H = new Headers(h);
+  if (key) H.append("Set-Cookie", "nm_ns_dev=" + key + "; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax");
+  return new Response(`<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nowa Mowa \u2014 weryfikacja urz\u0105dzenia</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center;color:#2B2520}.c{background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.08);padding:26px 24px;max-width:400px;width:calc(100% - 32px)}h1{font-size:20px;margin:0 0 6px}p{font-size:14px;color:#6B6157;margin:6px 0}input{width:100%;box-sizing:border-box;font-size:16px;padding:11px 12px;border:1px solid #DCCFB8;border-radius:10px;margin:6px 0}button{width:100%;font-size:16px;padding:11px;border:0;border-radius:10px;background:#E8820C;color:#fff;font-weight:700;cursor:pointer;margin-top:4px}button:disabled{opacity:.5}.m{font-size:13px;margin-top:8px;min-height:18px}.e{color:#B3261E}.k{letter-spacing:6px;text-align:center;font-size:22px}.h{display:none}</style></head><body><div class="c">
+<h1>\u{1F510} Nowe urz\u0105dzenie</h1><p>Do ns.nowamowa.com mo\u017Cna wej\u015B\u0107 tylko z zaufanego urz\u0105dzenia. Zweryfikuj t\u0119 przegl\u0105dark\u0119 jeden raz.</p>
+<div id="s1"><input id="em" type="email" autocomplete="email" placeholder="Tw\xF3j e-mail w NS" value="${escHtmlW(pre || "")}"><button id="b1">\u{1F4E7} Wy\u015Blij kod na e-mail</button><button id="b3" style="background:#fff;color:#8A5A00;border:1px solid #E6D3B0">\u{1F64B} Nie mam dost\u0119pu do maila \u2014 popro\u015B admina</button></div>
+<div id="s3" class="h"><p>Pro\u015Bba wys\u0142ana. Admin zatwierdzi to urz\u0105dzenie w panelu \u2014 podaj mu ten kod urz\u0105dzenia:</p><p style="font-size:26px;font-weight:800;letter-spacing:4px;text-align:center;color:#2B2520" id="did"></p><p>Ta strona sama si\u0119 otworzy po zatwierdzeniu.</p></div>
+<div id="s2" class="h"><p>Wpisz 6-cyfrowy kod z maila (wa\u017Cny 10 min):</p><input id="cd" class="k" inputmode="numeric" autocomplete="one-time-code" maxlength="6"><button id="b2">\u2713 Zatwierd\u017A urz\u0105dzenie</button><p>Mo\u017Cesz te\u017C poczeka\u0107 \u2014 admin mo\u017Ce zatwierdzi\u0107 to urz\u0105dzenie w panelu. Strona sama to wykryje.</p></div>
+<div class="m" id="m">${msg || ""}</div>${pre ? '<p style="text-align:center;margin-top:12px"><a href="#" id="bk" style="font-size:13px;color:#8A7452">\u21A9 wr\xF3\u0107 do wcze\u015Bniejszego konta na tym urz\u0105dzeniu</a></p>' : ""}</div><script>
+var $=function(i){return document.getElementById(i)},M=$("m"),T=null;
+function post(p,b){return fetch("/front/__nm/"+p,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(b)}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);return j})})}
+$("b1").onclick=function(){var e=$("em").value.trim();if(!/@/.test(e)){M.className="m e";M.textContent="Wpisz e-mail";return}this.disabled=true;var b=this;post("send",{email:e}).then(function(j){M.className="m";M.textContent=j.msg;$("s1").className="h";$("s2").className="";$("cd").focus();clearInterval(T);T=setInterval(function(){post("state",{}).then(function(s){if(s.ok_dev)location.reload()}).catch(function(){})},8000)}).catch(function(x){M.className="m e";M.textContent=x.message;setTimeout(function(){b.disabled=false},3000)})};
+if($("bk"))$("bk").onclick=function(e){e.preventDefault();post("clear",{}).then(function(){location.reload()}).catch(function(){location.reload()})};
+$("b3").onclick=function(){var e=$("em").value.trim();if(!/@/.test(e)){M.className="m e";M.textContent="Wpisz sw\xF3j e-mail w NS";return}this.disabled=true;var b=this;post("ask",{email:e}).then(function(j){M.className="m";M.textContent="";$("did").textContent=j.id||"\u2014";$("s1").className="h";$("s3").className="";clearInterval(T);T=setInterval(function(){post("state",{}).then(function(s){if(s.ok_dev)location.reload()}).catch(function(){})},6000)}).catch(function(x){M.className="m e";M.textContent=x.message;b.disabled=false})};
+$("b2").onclick=function(){var c=$("cd").value.replace(/[^0-9]/g,"");if(c.length!==6){M.className="m e";M.textContent="Wpisz 6 cyfr";return}this.disabled=true;var b=this;post("check",{email:$("em").value.trim(),code:c}).then(function(){M.className="m";M.textContent="\u2705 Urz\u0105dzenie zaufane \u2014 otwieram stron\u0119\u2026";setTimeout(function(){location.reload()},600)}).catch(function(x){M.className="m e";M.textContent=x.message;b.disabled=false})};
+<\/script></body></html>`, { status: 200, headers: H });
+}
+__name(nsgHtml, "nsgHtml");
+async function nsFrontGate(request, env, ctx, url) {
+  const pass = /* @__PURE__ */ __name(() => fetch(request), "pass");
+  if (Date.now() - (globalThis.__NSG_ANY || 0) > 6e5) {
+    globalThis.__NSG_ANY = Date.now();
+    try {
+      ctx.waitUntil(appSettingSet(env, "ns_gate_any", JSON.stringify({ at: Date.now(), host: url.hostname, path: url.pathname.slice(0, 80) })).catch(() => {
+      }));
+    } catch (e) {
+    }
+  }
+  const P = url.pathname;
+  if (request.method === "POST" && /\/(session|sessions|sign_in|login|auth)(\/|$)/i.test(P) && !request.headers.get("X-NM-Proxy")) {
+    try {
+      const key0 = nsgCookie(request), org = String(request.headers.get("Origin") || request.headers.get("Referer") || "");
+      try {
+        ctx.waitUntil(appSettingSet(env, "ns_login_last", JSON.stringify({ at: Date.now(), path: P, cookie: !!key0, origin: org.slice(0, 60), stage: "przysz\u0142o" })).catch(() => {
+        }));
+      } catch (e) {
+      }
+      if ((key0 || /^https:\/\/(ns|nsapp)\.nowamowa\.com/i.test(org)) && await nsGateOn(env)) {
+        const txt = await request.clone().text();
+        let em = "";
+        try {
+          let dec = txt;
+          try {
+            dec = decodeURIComponent(txt.replace(/\+/g, " "));
+          } catch (e) {
+          }
+          const m = dec.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+          em = m ? m[0] : "";
+        } catch (e) {
+        }
+        em = String(em).trim().toLowerCase();
+        try {
+          ctx.waitUntil(appSettingSet(env, "ns_login_last", JSON.stringify({ at: Date.now(), path: P, email: em ? em.replace(/^(.).*?(@.*)$/, "$1\u2022\u2022\u2022$2") : "(nie znalaz\u0142em e-maila)", cookie: !!key0, origin: org.slice(0, 60), stage: "sprawdzone" })).catch(() => {
+          }));
+        } catch (e) {
+        }
+        if (em) {
+          await devTables(env);
+          const ok = key0 ? await env.DB.prepare("SELECT 1 AS x FROM trusted_dev WHERE hash = ? AND email = ? AND status = 'ok'").bind(await devSha("ns|" + key0), em).first() : null;
+          if (!ok) {
+            const H = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            H.append("Set-Cookie", "nm_ns_need=" + encodeURIComponent(em) + "; Path=/; Max-Age=1800; Secure; SameSite=Lax");
+            const msg = "To urz\u0105dzenie nie jest jeszcze zweryfikowane dla konta " + em + ". Od\u015Bwie\u017C stron\u0119 (F5) i zweryfikuj je kodem z maila albo popro\u015B admina.";
+            return new Response(JSON.stringify({ error: msg, errors: [msg], message: msg }), { status: 401, headers: H });
+          }
+        }
+      }
+    } catch (e) {
+    }
+    return pass();
+  }
+  if (!(P === "/front" || P.startsWith("/front/"))) return pass();
+  let on = false;
+  try {
+    on = await nsGateOn(env);
+  } catch (e) {
+    return pass();
+  }
+  const key = nsgCookie(request);
+  if (P.startsWith("/front/__nm/") && request.method === "POST") {
+    try {
+      await devTables(env);
+      const b = await request.json().catch(() => ({})), now = Math.floor(Date.now() / 1e3), ip = request.headers.get("CF-Connecting-IP") || "";
+      if (!key) return json({ error: "Od\u015Bwie\u017C stron\u0119 (brak ciasteczka urz\u0105dzenia)" }, 400);
+      const hash = await devSha("ns|" + key);
+      if (P === "/front/__nm/clear") return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json", "Set-Cookie": "nm_ns_need=; Path=/; Max-Age=0; Secure; SameSite=Lax" } });
+      if (P === "/front/__nm/state") {
+        const nd = decodeURIComponent((String(request.headers.get("Cookie") || "").match(/(?:^|;\s*)nm_ns_need=([^;]+)/) || [])[1] || "").toLowerCase();
+        const r = await env.DB.prepare("SELECT 1 AS x FROM trusted_dev WHERE hash = ? AND status = 'ok'" + (nd ? " AND email = ?" : "")).bind(...nd ? [hash, nd] : [hash]).first();
+        if (r && nd) return new Response(JSON.stringify({ ok: true, ok_dev: true }), { headers: { "Content-Type": "application/json", "Set-Cookie": "nm_ns_need=; Path=/; Max-Age=0; Secure; SameSite=Lax" } });
+        return json({ ok: true, ok_dev: !!r });
+      }
+      const em = String(b.email || "").trim().toLowerCase().slice(0, 160);
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return json({ error: "Wpisz poprawny e-mail" }, 400);
+      const generic = { ok: true, msg: "Je\u015Bli to konto istnieje w NS, wys\u0142ali\u015Bmy na nie kod." };
+      if (P === "/front/__nm/send") {
+        const u = await nsUserByEmail(env, em).catch(() => null);
+        if (!u) return json(generic);
+        const info = { ua: request.headers.get("User-Agent") || "", ip, city: request.cf && request.cf.city || "", country: request.cf && request.cf.country || "" };
+        const r = await devRow(env, hash, em, info, true);
+        if (!r) return json(generic);
+        if (r.status === "ok") return json({ ok: true, msg: "To urz\u0105dzenie jest ju\u017C zaufane \u2014 od\u015Bwie\u017C stron\u0119." });
+        if (!/^strona NS/.test(r.name || "")) {
+          await env.DB.prepare("UPDATE trusted_dev SET name = ? WHERE hash = ? AND email = ?").bind("strona NS \xB7 " + (r.name || devUaName(info.ua)), hash, em).run();
+        }
+        const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), nDay = r.code_day === day ? r.code_n || 0 : 0;
+        if (r.code_sent && now - r.code_sent < 60) return json({ error: "Kod ju\u017C wys\u0142any \u2014 odczekaj minut\u0119" }, 429);
+        if (nDay >= 5) return json({ error: "Za du\u017Co kod\xF3w dzi\u015B \u2014 popro\u015B admina o zatwierdzenie" }, 429);
+        const code = String(1e5 + crypto.getRandomValues(new Uint32Array(1))[0] % 9e5), account = await appSettingGet(env, "google_account") || "";
+        const html = '<div style="font-family:Arial,sans-serif;font-size:15px;color:#222"><p>Kod weryfikacji nowego urz\u0105dzenia dla <b>ns.nowamowa.com</b>:</p><p style="font-size:30px;font-weight:bold;letter-spacing:6px">' + code + "</p><p>Urz\u0105dzenie: <b>" + escHtmlW(devUaName(info.ua)) + "</b>" + (info.city ? " \xB7 " + escHtmlW(info.city) : "") + '<br>Kod jest wa\u017Cny 10 minut.</p><p style="color:#B3261E">Je\u015Bli to nie Ty \u2014 nie wpisuj kodu i zmie\u0144 has\u0142o.</p></div>';
+        const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: em, subject: "Kod weryfikacji urz\u0105dzenia (NS): " + code, html }));
+        if (!sres || !sres.ok) return json({ error: "Nie uda\u0142o si\u0119 wys\u0142a\u0107 maila \u2014 spr\xF3buj za chwil\u0119" }, 502);
+        await env.DB.prepare("UPDATE trusted_dev SET code_hash = ?, code_exp = ?, code_tries = 0, code_sent = ?, code_day = ?, code_n = ? WHERE hash = ? AND email = ?").bind(await devSha(hash + "|" + code), now + 600, now, day, nDay + 1, hash, em).run();
+        DEV_CACHE.delete(hash + "|" + em);
+        return json(generic);
+      }
+      if (P === "/front/__nm/ask") {
+        const u = await nsUserByEmail(env, em).catch(() => null), info = { ua: request.headers.get("User-Agent") || "", ip, city: request.cf && request.cf.city || "", country: request.cf && request.cf.country || "" };
+        if (!u) return json({ ok: true, id: crypto.randomUUID().slice(0, 8) });
+        const r = await devRow(env, hash, em, info, true);
+        if (!r) return json({ error: "Spr\xF3buj ponownie" }, 500);
+        if (!/^strona NS/.test(r.name || "")) await env.DB.prepare("UPDATE trusted_dev SET name = ? WHERE hash = ? AND email = ?").bind("strona NS \xB7 " + (r.name || devUaName(info.ua)), hash, em).run();
+        await env.DB.prepare("UPDATE trusted_dev SET how = 'prosi admina o zatwierdzenie', last_at = ? WHERE hash = ? AND email = ? AND status = 'pending'").bind(now, hash, em).run();
+        DEV_CACHE.delete(hash + "|" + em);
+        try {
+          await auditLog(env, ctx, request, { email: em }, "\u{1F64B} strona NS \u2014 pro\u015Bba o zatwierdzenie urz\u0105dzenia", "urz\u0105dzenie:" + r.id, r.name || "");
+        } catch (e) {
+        }
+        return json({ ok: true, id: r.id });
+      }
+      if (P === "/front/__nm/check") {
+        const r = await env.DB.prepare("SELECT * FROM trusted_dev WHERE hash = ? AND email = ?").bind(hash, em).first();
+        if (!r || !r.code_hash || now > (r.code_exp || 0)) return json({ error: "Kod wygas\u0142 albo z\u0142y e-mail \u2014 wy\u015Blij nowy" }, 400);
+        if ((r.code_tries || 0) >= 5) return json({ error: "Za du\u017Co pr\xF3b \u2014 wy\u015Blij nowy kod" }, 429);
+        if (await devSha(hash + "|" + String(b.code || "").replace(/\D/g, "")) !== r.code_hash) {
+          await env.DB.prepare("UPDATE trusted_dev SET code_tries = COALESCE(code_tries, 0) + 1 WHERE hash = ? AND email = ?").bind(hash, em).run();
+          return json({ error: "Z\u0142y kod" }, 400);
+        }
+        await env.DB.prepare("UPDATE trusted_dev SET status = 'ok', approved_at = ?, approved_by = ?, how = 'kod z maila (strona NS)', code_hash = NULL, last_at = ? WHERE hash = ? AND email = ?").bind(now, em, now, hash, em).run();
+        DEV_CACHE.delete(hash + "|" + em);
+        try {
+          await auditLog(env, ctx, request, { email: em }, "\u{1F310} strona NS \u2014 urz\u0105dzenie zweryfikowane (kod z maila)", "urz\u0105dzenie:" + r.id, r.name || "");
+        } catch (e) {
+        }
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json", "Set-Cookie": "nm_ns_need=; Path=/; Max-Age=0; Secure; SameSite=Lax" } });
+      }
+      return json({ error: "Nie znaleziono" }, 404);
+    } catch (e) {
+      return json({ error: "B\u0142\u0105d \u2014 spr\xF3buj ponownie" }, 500);
+    }
+  }
+  if (Date.now() - (globalThis.__NSG_SEEN || 0) > 6e5) {
+    globalThis.__NSG_SEEN = Date.now();
+    try {
+      ctx.waitUntil(appSettingSet(env, "ns_gate_seen", String(Date.now())).catch(() => {
+      }));
+    } catch (e) {
+    }
+  }
+  if (!on) return pass();
+  const need = decodeURIComponent((String(request.headers.get("Cookie") || "").match(/(?:^|;\s*)nm_ns_need=([^;]+)/) || [])[1] || "").toLowerCase();
+  try {
+    if (key) {
+      await devTables(env);
+      const hash = await devSha("ns|" + key), r = await env.DB.prepare("SELECT hash, email, status, last_at FROM trusted_dev WHERE hash = ? AND status = 'ok'" + (need ? " AND email = ?" : "") + " ORDER BY last_at DESC LIMIT 1").bind(...need ? [hash, need] : [hash]).first(), now = Math.floor(Date.now() / 1e3);
+      if (r && now - (r.last_at || now) <= 90 * 86400) {
+        if (now - (r.last_at || 0) > 600) ctx.waitUntil(env.DB.prepare("UPDATE trusted_dev SET last_at = ? WHERE hash = ?").bind(now, hash).run().catch(() => {
+        }));
+        return pass();
+      }
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") return new Response("Urz\u0105dzenie niezweryfikowane", { status: 403 });
+    return nsgHtml(key ? "" : nsgNewKey(), need ? "Zaloguj si\u0119 na konto <b>" + escHtmlW(need) + "</b> \u2014 zweryfikuj to urz\u0105dzenie tak\u017Ce dla niego." : "", need);
+  } catch (e) {
+    return nsgHtml(key ? "" : nsgNewKey(), "\u26A0\uFE0F Chwilowy b\u0142\u0105d weryfikacji \u2014 od\u015Bwie\u017C stron\u0119.");
+  }
+}
+__name(nsFrontGate, "nsFrontGate");
+async function nsStoriesPrivate(env) {
+  const pg = new Client({ connectionString: env.HYPERDRIVE_STUDENT_SETUP.connectionString });
+  await pg.connect();
+  const out = { cols: [], changed: 0 };
+  try {
+    const C = (await pg.query("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'users' AND column_name IN ('my_history_public', 'my_nowamowa_public')")).rows;
+    for (const c of C) {
+      const off = /bool/i.test(c.data_type) ? "false" : "0", on = /bool/i.test(c.data_type) ? "IS TRUE" : "<> 0";
+      const r = await pg.query("UPDATE users SET " + c.column_name + " = " + off + " WHERE " + c.column_name + " " + on);
+      out.cols.push(c.column_name);
+      out.changed += r.rowCount || 0;
+    }
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  return out;
+}
+__name(nsStoriesPrivate, "nsStoriesPrivate");
+async function nsStoriesPrivateTick(env) {
+  const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  if (await appSettingGet(env, "stories_off_day") === day) return;
+  await appSettingSet(env, "stories_off_day", day);
+  try {
+    const r = await nsStoriesPrivate(env);
+    await appSettingSet(env, "stories_off_last", JSON.stringify(Object.assign({ at: Date.now() }, r)));
+  } catch (e) {
+    await appSettingSet(env, "stories_off_last", JSON.stringify({ at: Date.now(), error: String(e && e.message || e).slice(0, 200) }));
+  }
+}
+__name(nsStoriesPrivateTick, "nsStoriesPrivateTick");
+async function contactAuthBase(env, nsToken, nsEmail, nsServer) {
   const valid = await validateNsToken(nsToken, nsEmail, nsServer);
   if (!valid) return null;
   const u = await nsUserByEmail(env, nsEmail);
@@ -12235,7 +12747,7 @@ async function contactAuth(env, nsToken, nsEmail, nsServer) {
   if (!u || /student|client|kursant/.test(role) || role === "") return { forbidden: true };
   return { email: String(nsEmail).toLowerCase(), admin: role === "admin" };
 }
-__name(contactAuth, "contactAuth");
+__name(contactAuthBase, "contactAuthBase");
 var NS_USER_MEM = /* @__PURE__ */ new Map();
 async function nsUserByEmail(env, email) {
   if (!email) return null;
