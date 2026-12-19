@@ -10075,6 +10075,10 @@ async function handleNsProxy(request, url, env) {
   const nsPath = url.pathname.replace("/ns-proxy", "");
   const isRecordsGet = request.method === "GET" && /^\/api\/v1\/records(\/\d+)?(\?|$)/.test(nsPath);
   const isReviewWrite = request.method === "PUT" && /^\/api\/v1\/records\/\d+\/review$/.test(nsPath);
+  {
+    const g = await nsDelGuard(request, env, nsPath, "panel");
+    if (g) return g;
+  }
   if (isRecordsGet) {
     const allowed = await hasTrainerPermission(env, emailHeader, "can_view_recordings");
     if (!allowed) return json({ error: "Brak uprawnie\u0144 do podgl\u0105du nagra\u0144" }, 403);
@@ -12557,6 +12561,10 @@ async function nsFrontGate(request, env, ctx, url) {
     }
   }
   const P = url.pathname;
+  {
+    const g = await nsDelGuard(request, env, P, "strona NS");
+    if (g) return g;
+  }
   if (request.method === "POST" && /\/(session|sessions|sign_in|login|auth)(\/|$)/i.test(P) && !request.headers.get("X-NM-Proxy")) {
     try {
       const key0 = nsgCookie(request), org = String(request.headers.get("Origin") || request.headers.get("Referer") || "");
@@ -12706,6 +12714,92 @@ async function nsFrontGate(request, env, ctx, url) {
   }
 }
 __name(nsFrontGate, "nsFrontGate");
+async function nsDelGuard(request, env, P, src) {
+  const m = String(P || "").match(/^\/api\/v1\/(users|students|trainers)(?:\/([^/?#]+))?/i);
+  if (!m) return null;
+  let isDel = request.method === "DELETE";
+  if (!isDel && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {
+    try {
+      const t = await request.clone().text();
+      isDel = /(^|[&{,\s"])_method"?\s*[:=]\s*"?delete/i.test(t) || /\/(destroy|delete|remove)/i.test(P);
+    } catch (e) {
+    }
+  }
+  if (!isDel) return null;
+  const em = String(request.headers.get("Email") || "").trim().toLowerCase();
+  let role = null, target = null;
+  try {
+    const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+    await pg.connect();
+    try {
+      if (em) role = ((await pg.query("SELECT role FROM users WHERE LOWER(email) = $1 AND deleted_at IS NULL LIMIT 1", [em])).rows[0] || {}).role || null;
+      if (m[2]) target = (await pg.query("SELECT id::text AS id, role, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, email FROM users WHERE id::text = $1 LIMIT 1", [m[2]])).rows[0] || null;
+    } finally {
+      try {
+        await pg.end();
+      } catch (e) {
+      }
+    }
+  } catch (e) {
+    role = null;
+  }
+  if (role === "admin") return null;
+  if (role === "trainer" && target && target.role === "student" && em) {
+    try {
+      const pw = new Client({ connectionString: env.HYPERDRIVE_STUDENT_SETUP.connectionString });
+      await pw.connect();
+      let from = null, ok = false;
+      try {
+        const me = ((await pw.query("SELECT id::text AS id FROM users WHERE LOWER(email) = $1 AND deleted_at IS NULL LIMIT 1", [em])).rows[0] || {}).id;
+        const r = (await pw.query("SELECT u.students_group_id::text AS g, g.name FROM users u LEFT JOIN students_groups g ON g.id = u.students_group_id WHERE u.id::text = $1 LIMIT 1", [target.id])).rows[0] || {};
+        from = r.g || null;
+        const mine = me && from ? (await pw.query("SELECT 1 FROM students_groups_users WHERE students_group_id::text = $1 AND user_id::text = $2 LIMIT 1", [from, me])).rows.length > 0 : false;
+        if (mine) {
+          await pw.query("UPDATE users SET students_group_id = NULL WHERE id::text = $1", [target.id]);
+          ok = true;
+          try {
+            await env.DB.prepare("CREATE TABLE IF NOT EXISTS ns_group_removed (sid TEXT NOT NULL, from_group TEXT, group_name TEXT, by_email TEXT, at INTEGER)").run();
+            await env.DB.prepare("INSERT INTO ns_group_removed (sid, from_group, group_name, by_email, at) VALUES (?, ?, ?, ?, ?)").bind(target.id, from, r.name || "", em, Math.floor(Date.now() / 1e3)).run();
+          } catch (e) {
+          }
+          try {
+            await env.DB.prepare("DELETE FROM trainer_students WHERE student_id = ? AND trainer_id = ?").bind(target.id, me).run();
+          } catch (e) {
+          }
+        }
+      } finally {
+        try {
+          await pw.end();
+        } catch (e) {
+        }
+      }
+      if (ok) {
+        try {
+          await auditLog(env, null, request, { email: em }, "\u{1F9F9} trener wypisa\u0142 kursanta ze swojej grupy (zamiast usuni\u0119cia z NS)", "kursant:" + target.id, (target.name || "") + " \xB7 " + (target.email || "") + " \xB7 z grupy " + (from || ""));
+        } catch (e) {
+        }
+        try {
+          await appSettingSet(env, "ns_del_block_last", JSON.stringify({ at: Date.now(), by: em, src, target: (target.name || target.id) + " \u2014 wypisany z grupy (nie usuni\u0119ty)" }));
+        } catch (e) {
+        }
+        const msg2 = "Kursant zosta\u0142 wypisany z Twojej grupy. W bazie zostaje (bez grupy) \u2014 usun\u0105\u0107 konto mo\u017Ce tylko administrator.";
+        return new Response(JSON.stringify({ ok: true, removed_from_group: true, message: msg2 }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+      }
+    } catch (e) {
+    }
+  }
+  try {
+    await appSettingSet(env, "ns_del_block_last", JSON.stringify({ at: Date.now(), by: em, src, target: target ? (target.name || target.id) + " (" + target.role + ")" : String(m[2] || "") }));
+  } catch (e) {
+  }
+  try {
+    await auditLog(env, null, request, { email: em || "?" }, "\u{1F6E1} zablokowano usuni\u0119cie konta w NS (" + src + ")", target ? "kursant:" + target.id : String(m[2] || ""), target ? (target.name || "") + " \xB7 " + (target.email || "") + " \xB7 rola " + target.role : "");
+  } catch (e) {
+  }
+  const msg = "Usuwa\u0107 konta w NS mo\u017Ce tylko administrator. Je\u015Bli kursant jest nieaktywny, przenie\u015B go do grupy \u201EArchiwum\u201D albo popro\u015B admina.";
+  return new Response(JSON.stringify({ error: msg, errors: [msg], message: msg }), { status: 403, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+}
+__name(nsDelGuard, "nsDelGuard");
 async function nsStoriesPrivate(env) {
   const pg = new Client({ connectionString: env.HYPERDRIVE_STUDENT_SETUP.connectionString });
   await pg.connect();
