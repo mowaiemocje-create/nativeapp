@@ -6819,6 +6819,15 @@ var worker_default = {
           return new Response(o.body, { headers: { "Content-Type": o.httpMetadata && o.httpMetadata.contentType || "application/pdf", "Content-Disposition": 'inline; filename="' + k.split("/").pop() + '"', "Cache-Control": "private, max-age=600", "Access-Control-Allow-Origin": "*" } });
         }
         if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (url.pathname === "/materials/book" && request.method === "POST") {
+          const id = String(url.searchParams.get("id") || ""), lang = String(url.searchParams.get("lang") || "pl").toLowerCase(), T = { basic: "Ksi\u0105\u017Ceczka Basic", u1: "Ksi\u0105\u017Ceczka U1 + U1K", fix: "Ksi\u0105\u017Ceczka FIX + K1" };
+          if (!T[id] || !/^(pl|cs|sk|en|hu|de|es)$/.test(lang)) return json({ error: "Z\u0142a ksi\u0105\u017Ceczka albo j\u0119zyk" }, 400);
+          const buf = await request.arrayBuffer();
+          if (!buf.byteLength || buf.byteLength > 40 * 1024 * 1024) return json({ error: "Plik pusty albo za du\u017Cy (maks. 40 MB)" }, 400);
+          const key = "materialy/ksiazeczki/" + id + (lang === "pl" ? "" : "." + lang) + ".pdf";
+          await R2.put(key, buf, { httpMetadata: { contentType: "application/pdf" }, customMetadata: { title: T[id] + (lang === "pl" ? "" : " (" + lang.toUpperCase() + ")"), cat: "ksiazeczki", lang, order: "1", by: who.email } });
+          return json({ ok: true, key });
+        }
         if (url.pathname === "/materials/upload" && request.method === "POST") {
           const buf = await request.arrayBuffer();
           if (!buf.byteLength || buf.byteLength > 40 * 1024 * 1024) return json({ error: "Plik pusty albo za du\u017Cy (maks. 40 MB)" }, 400);
