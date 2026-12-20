@@ -5679,6 +5679,9 @@ var worker_default = {
     if (url.hostname === "ns.nowamowa.com" || url.hostname === "nsapp.nowamowa.com") return nsFrontGate(request, env, ctx, url);
     if (/(^|\.)nowamowa\.com$/i.test(url.hostname) && !/^ask\./i.test(url.hostname)) return fetch(request);
     devNote(request, url);
+    if (url.pathname === "/yt/playlist") return ytPlaylist(url, env);
+    if (url.pathname === "/dopytanie" || url.pathname === "/dopytanie/save") return handleFuPublic(request, env, ctx, url);
+    if (url.pathname.startsWith("/surveys/followup")) return handleFollowup(request, env, ctx, url);
     if (url.pathname.startsWith("/dev/")) return handleDev(request, env, ctx, url);
     if (/^ask\./i.test(url.hostname)) {
       const m = url.pathname.match(/^\/(pl|sk|cs|cz|en)\/?$/i);
@@ -7340,8 +7343,8 @@ var worker_default = {
             if (!SIDOK(sid)) return json({ error: "Brak osoby" }, 400);
             return json({ ok: true, links: (await env.DB.prepare("SELECT id, url, title, at FROM person_links WHERE sid = ? ORDER BY id").bind(sid).all()).results || [] });
           }
-          if (!who.admin) return json({ error: "Tylko administrator" }, 403);
           const b2 = await request.json().catch(() => ({}));
+          if (url.pathname === "/person-links/delete" && !who.admin) return json({ error: "Usuwa\u0107 mo\u017Ce tylko administrator" }, 403);
           if (url.pathname === "/person-links" && request.method === "POST") {
             const sid = String(b2.sid || ""), u = String(b2.url || "").trim().slice(0, 500);
             if (!SIDOK(sid)) return json({ error: "Brak osoby" }, 400);
@@ -7355,7 +7358,7 @@ var worker_default = {
           }
           return json({ error: "Nieznana operacja" }, 404);
         }
-        if (!who.admin && request.method !== "GET") return json({ error: "Tylko administrator" }, 403);
+        if (!who.admin && request.method !== "GET" && !/^\/photos\/(upload|faces|meta)$/.test(url.pathname)) return json({ error: "Usuwa\u0107 mo\u017Ce tylko administrator" }, 403);
         if (url.pathname === "/photos/img" && request.method === "GET") {
           const o = await env.RECORDINGS.get("photos/" + (Number(url.searchParams.get("id")) || 0) + ".jpg");
           if (!o) return json({ error: "Brak zdj\u0119cia" }, 404);
@@ -7444,7 +7447,7 @@ var worker_default = {
           if (!o) return json({ error: "Brak zdj\u0119cia" }, 404);
           return new Response(o.body, { headers: { "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=60", "Access-Control-Allow-Origin": "*" } });
         }
-        if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (!who.admin && url.pathname !== "/student-photo/upload") return json({ error: "Usuwa\u0107 mo\u017Ce tylko administrator" }, 403);
         if (url.pathname === "/student-photo/upload" && request.method === "POST") {
           const buf = await request.arrayBuffer();
           if (!buf.byteLength || buf.byteLength > 3 * 1024 * 1024) return json({ error: "Zdj\u0119cie jest za du\u017Ce (maks. 3 MB po przyci\u0119ciu)" }, 400);
@@ -12809,6 +12812,136 @@ async function nsDelGuard(request, env, P, src) {
   return new Response(JSON.stringify({ error: msg, errors: [msg], message: msg }), { status: 403, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
 }
 __name(nsDelGuard, "nsDelGuard");
+async function ytPlaylist(url, env) {
+  const id = String(url.searchParams.get("list") || ""), H = { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600" };
+  if (!/^PL2dR-L8izDa[\w-]{10,30}$/.test(id)) return new Response(JSON.stringify({ ok: false, error: "Nieznana playlista" }), { status: 400, headers: H });
+  const ck = "yt_pl_" + id;
+  try {
+    const c = JSON.parse(await appSettingGet(env, ck) || "null");
+    if (c && Date.now() - c.at < 6 * 36e5) return new Response(JSON.stringify({ ok: true, items: c.items }), { headers: H });
+  } catch (e) {
+  }
+  let items = [];
+  try {
+    const r = await fetch("https://www.youtube.com/feeds/videos.xml?playlist_id=" + id, { headers: { "User-Agent": "Mozilla/5.0" } }), x = await r.text();
+    for (const e of x.split("<entry>").slice(1)) {
+      const v = (e.match(/<yt:videoId>([\w-]{11})<\/yt:videoId>/) || [])[1], t = (e.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "";
+      if (v) items.push({ v, t: t.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim().slice(0, 140) });
+    }
+  } catch (e) {
+  }
+  if (items.length) {
+    try {
+      await appSettingSet(env, ck, JSON.stringify({ at: Date.now(), items }));
+    } catch (e) {
+    }
+  }
+  return new Response(JSON.stringify({ ok: true, items }), { headers: H });
+}
+__name(ytPlaylist, "ytPlaylist");
+async function fuTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS sv_followup (id TEXT PRIMARY KEY, email TEXT, sv_key TEXT, name TEXT, lang TEXT, questions TEXT, answers TEXT, status TEXT, by_email TEXT, created_at INTEGER, updated_at INTEGER, sent_at INTEGER, sent_via TEXT, answered_at INTEGER)").run();
+}
+__name(fuTable, "fuTable");
+function fuView(r) {
+  let q = [], a = {};
+  try {
+    q = JSON.parse(r.questions || "[]");
+  } catch (e) {
+  }
+  try {
+    a = JSON.parse(r.answers || "{}");
+  } catch (e) {
+  }
+  return { id: r.id, email: r.email, key: r.sv_key, name: r.name, questions: q, answers: a, status: r.status, by: r.by_email, created_at: r.created_at, updated_at: r.updated_at, sent_at: r.sent_at, sent_via: r.sent_via, answered_at: r.answered_at };
+}
+__name(fuView, "fuView");
+async function handleFollowup(request, env, ctx, url) {
+  const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+  if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+  if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+  await fuTable(env);
+  const P = url.pathname, now = Math.floor(Date.now() / 1e3), body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+  if (P === "/surveys/followup" && request.method === "GET") {
+    const em = String(url.searchParams.get("email") || "").trim().toLowerCase(), key = String(url.searchParams.get("key") || "");
+    if (!em && !key) return json({ error: "Brak osoby" }, 400);
+    const L = ((await env.DB.prepare("SELECT * FROM sv_followup WHERE (email = ? AND email <> '') OR (sv_key = ? AND sv_key <> '') ORDER BY created_at DESC LIMIT 20").bind(em, key).all()).results || []).map(fuView);
+    return json({ ok: true, list: L });
+  }
+  if (P === "/surveys/followup/save" && request.method === "POST") {
+    const Q = (Array.isArray(body.questions) ? body.questions : []).map((x) => String(x || "").trim().slice(0, 400)).filter(Boolean).slice(0, 25);
+    if (!Q.length) return json({ error: "Dodaj przynajmniej jedno pytanie" }, 400);
+    const em = String(body.email || "").trim().toLowerCase().slice(0, 160), key = String(body.key || "").slice(0, 200), nm = String(body.name || "").slice(0, 120), lang = /^(pl|sk|cs|en|hu|de)$/.test(body.lang) ? body.lang : "pl";
+    let id = String(body.id || "");
+    if (id) {
+      const r = await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(id).first();
+      if (!r) return json({ error: "Nie ma takiego dopytania" }, 404);
+      await env.DB.prepare("UPDATE sv_followup SET questions = ?, name = COALESCE(NULLIF(?, ''), name), lang = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(Q), nm, lang, now, id).run();
+    } else {
+      if (!em && !key) return json({ error: "Brak osoby" }, 400);
+      id = nsgNewKey().slice(0, 24);
+      await env.DB.prepare("INSERT INTO sv_followup (id, email, sv_key, name, lang, questions, answers, status, by_email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, '{}', 'draft', ?, ?, ?)").bind(id, em, key, nm, lang, JSON.stringify(Q), who.email, now, now).run();
+    }
+    await auditLog(env, ctx, request, who, "\u2753 dopytanie \u2014 pytania zapisane", em || key, Q.length + " pyt.");
+    return json({ ok: true, id, url: url.origin + "/dopytanie?t=" + id });
+  }
+  if (P === "/surveys/followup/send" && request.method === "POST") {
+    if (!who.admin) return json({ error: "Wysy\u0142a administrator" }, 403);
+    const r = await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(String(body.id || "")).first();
+    if (!r) return json({ error: "Nie ma takiego dopytania" }, 404);
+    const via = body.via === "whatsapp" ? "whatsapp" : body.via === "link" ? "link" : "mail";
+    if (via === "mail") {
+      const to = String(body.to || r.email || "").trim();
+      if (!/@/.test(to)) return json({ error: "Brak adresu e-mail" }, 400);
+      const account = await appSettingGet(env, "google_account") || "";
+      const sres = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to, subject: String(body.subject || "Kilka pyta\u0144 po konsultacji").slice(0, 200), html: String(body.html || "").slice(0, 6e4) }));
+      if (!sres || !sres.ok) return json({ error: "Nie wys\u0142ano: " + (sres && sres.error || "?") }, 502);
+    }
+    await env.DB.prepare("UPDATE sv_followup SET status = CASE WHEN status = 'answered' THEN status ELSE 'sent' END, sent_at = ?, sent_via = ? WHERE id = ?").bind(now, via, r.id).run();
+    await auditLog(env, ctx, request, who, "\u2753 dopytanie wys\u0142ane (" + via + ")", r.email || r.sv_key, r.name || "");
+    return json({ ok: true });
+  }
+  if (P === "/surveys/followup/delete" && request.method === "POST") {
+    if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+    await env.DB.prepare("DELETE FROM sv_followup WHERE id = ?").bind(String(body.id || "")).run();
+    return json({ ok: true });
+  }
+  return json({ error: "Nie znaleziono" }, 404);
+}
+__name(handleFollowup, "handleFollowup");
+var FU_TXT = {
+  pl: ["Kilka pyta\u0144 po konsultacji", "Dzi\u0119kujemy za rozmow\u0119. Odpowiedz, prosz\u0119, na kilka dodatkowych pyta\u0144 \u2014 pomog\u0105 nam lepiej przygotowa\u0107 Tw\xF3j trening.", "Wy\u015Blij odpowiedzi", "\u2705 Dzi\u0119kujemy! Odpowiedzi zapisane. Mo\u017Cesz je jeszcze poprawi\u0107 i wys\u0142a\u0107 ponownie.", "Link wygas\u0142 albo jest nieprawid\u0142owy.", "Zapisuj\u0119\u2026", "Nie uda\u0142o si\u0119 zapisa\u0107 \u2014 spr\xF3buj ponownie."],
+  sk: ["Nieko\u013Eko ot\xE1zok po konzult\xE1cii", "\u010Eakujeme za rozhovor. Odpovedz, pros\xEDm, na nieko\u013Eko dopl\u0148uj\xFAcich ot\xE1zok \u2014 pom\xF4\u017Eu n\xE1m lep\u0161ie pripravi\u0165 tvoj tr\xE9ning.", "Odosla\u0165 odpovede", "\u2705 \u010Eakujeme! Odpovede s\xFA ulo\u017Een\xE9. M\xF4\u017Ee\u0161 ich e\u0161te opravi\u0165 a odosla\u0165 znova.", "Odkaz vypr\u0161al alebo je neplatn\xFD.", "Uklad\xE1m\u2026", "Nepodarilo sa ulo\u017Ei\u0165 \u2014 sk\xFAs znova."],
+  cs: ["N\u011Bkolik ot\xE1zek po konzultaci", "D\u011Bkujeme za rozhovor. Odpov\u011Bz pros\xEDm na n\u011Bkolik dopl\u0148uj\xEDc\xEDch ot\xE1zek \u2014 pomohou n\xE1m l\xE9pe p\u0159ipravit tv\u016Fj tr\xE9nink.", "Odeslat odpov\u011Bdi", "\u2705 D\u011Bkujeme! Odpov\u011Bdi jsou ulo\u017Een\xE9. M\u016F\u017Ee\u0161 je je\u0161t\u011B opravit a odeslat znovu.", "Odkaz vypr\u0161el nebo je neplatn\xFD.", "Ukl\xE1d\xE1m\u2026", "Nepoda\u0159ilo se ulo\u017Eit \u2014 zkus to znovu."],
+  en: ["A few questions after the consultation", "Thank you for the conversation. Please answer a few more questions \u2014 they will help us prepare your training.", "Send answers", "\u2705 Thank you! Your answers are saved. You can still edit and send them again.", "This link has expired or is invalid.", "Saving\u2026", "Could not save \u2014 please try again."]
+};
+async function handleFuPublic(request, env, ctx, url) {
+  await fuTable(env);
+  const H = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" }, now = Math.floor(Date.now() / 1e3);
+  if (url.pathname === "/dopytanie/save" && request.method === "POST") {
+    const b = await request.json().catch(() => ({})), r2 = await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(String(b.t || "").slice(0, 40)).first();
+    if (!r2 || now - (r2.sent_at || r2.created_at || 0) > 30 * 86400) return json({ error: "expired" }, 404);
+    const Q = JSON.parse(r2.questions || "[]"), A = {};
+    Q.forEach((q, i) => {
+      const v2 = String((b.answers || {})[i] || "").slice(0, 4e3);
+      if (v2.trim()) A[i] = v2;
+    });
+    await env.DB.prepare("UPDATE sv_followup SET answers = ?, answered_at = ?, status = 'answered' WHERE id = ?").bind(JSON.stringify(A), now, r2.id).run();
+    return json({ ok: true });
+  }
+  const t = String(url.searchParams.get("t") || "").slice(0, 40), r = t ? await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(t).first() : null, T = FU_TXT[r && r.lang || "pl"] || FU_TXT.pl;
+  if (!r || now - (r.sent_at || r.created_at || 0) > 30 * 86400) return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;padding:30px;text-align:center">' + T[4] + "</body>", { status: 404, headers: H });
+  const v = fuView(r), first = String(v.name || "").split(/\s+/)[0] || "";
+  return new Response(`<!doctype html><html lang="${r.lang || "pl"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nowa Mowa \u2014 ${escHtmlW(T[0])}</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;color:#2B2520}.w{max-width:640px;margin:0 auto;padding:20px 16px 60px}h1{font-size:21px;margin:6px 0}p.l{color:#6B6157;font-size:15px}.q{background:#fff;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.06);padding:14px 16px;margin:12px 0}.q b{display:block;font-size:15.5px;margin-bottom:8px}textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;font-size:15px;padding:10px;border:1px solid #DCCFB8;border-radius:10px}button{width:100%;font-size:17px;padding:13px;border:0;border-radius:12px;background:#E8820C;color:#fff;font-weight:700;margin-top:10px}.m{text-align:center;margin-top:10px;font-size:14px;min-height:20px}</style></head><body><div class="w">
+<div style="font-weight:800;color:#E8820C">Nowa Mowa</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " : ""}${escHtmlW(T[1])}</p>
+${v.questions.map((q, i) => `<div class="q"><b>${i + 1}. ${escHtmlW(q)}</b><textarea data-i="${i}">${escHtmlW(v.answers[i] || "")}</textarea></div>`).join("")}
+<button id="b">${escHtmlW(T[2])}</button><div class="m" id="m"></div></div><script>
+document.getElementById("b").onclick=function(){var b=this,m=document.getElementById("m"),A={};document.querySelectorAll("textarea").forEach(function(x){A[x.getAttribute("data-i")]=x.value});b.disabled=true;m.textContent=${JSON.stringify(T[5])};
+fetch("/dopytanie/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({t:${JSON.stringify(t)},answers:A})}).then(function(r){if(!r.ok)throw 0;m.textContent=${JSON.stringify(T[3])};b.disabled=false}).catch(function(){m.textContent=${JSON.stringify(T[6])};b.disabled=false})};
+<\/script></body></html>`, { headers: H });
+}
+__name(handleFuPublic, "handleFuPublic");
 async function nsStoriesPrivate(env) {
   const pg = new Client({ connectionString: env.HYPERDRIVE_STUDENT_SETUP.connectionString });
   await pg.connect();
@@ -25839,6 +25972,15 @@ async function ensureContactCalls(env) {
     await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_contact_calls_callee ON contact_calls(callee_id)").run();
   } catch (e) {
   }
+  if (!globalThis.__CC_DIR) {
+    globalThis.__CC_DIR = 1;
+    for (const c of ["dir TEXT", "caller_name TEXT"]) {
+      try {
+        await env.DB.prepare("ALTER TABLE contact_calls ADD COLUMN " + c).run();
+      } catch (e) {
+      }
+    }
+  }
 }
 __name(ensureContactCalls, "ensureContactCalls");
 async function contactCallLog(env, sid, b) {
@@ -25889,7 +26031,7 @@ async function contactCallsGet(env, sid, from, to) {
   }
   const made = [], received = [];
   for (const r of rows) {
-    const it = { record_id: r.ns_record_id, date: r.rec_date, caller_id: r.caller_id, caller_name: names[r.caller_id] || null, callee_id: r.callee_id, callee_name: r.callee_name, list_id: r.list_id };
+    const it = { record_id: r.ns_record_id, date: r.rec_date, caller_id: r.caller_id, caller_name: names[r.caller_id] || r.caller_name || null, dir: r.dir || null, callee_id: r.callee_id, callee_name: r.callee_name, list_id: r.list_id };
     if (String(r.caller_id) === String(sid)) made.push(it);
     else received.push(it);
   }
@@ -26109,8 +26251,13 @@ async function contactCallTrainerSet(env, b) {
   if (!calleeId && !calleeName) return { ok: false, error: "Wybierz osob\u0119" };
   if (calleeId && calleeId === String(ri.uid)) return { ok: false, error: "Kursant nie dzwoni\u0142 sam do siebie" };
   const day = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || "")) ? String(b.date) : (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  if (b.dir === "in") {
+    await env.DB.prepare(`INSERT INTO contact_calls (ns_record_id, caller_id, callee_id, callee_name, list_id, rec_date, created_at, dir, caller_name) VALUES (?, ?, ?, ?, ?, ?, ?, 'in', ?)
+      ON CONFLICT(ns_record_id) DO UPDATE SET caller_id = excluded.caller_id, callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id, dir = 'in', caller_name = excluded.caller_name`).bind(rid, calleeId || ("x:" + calleeName).slice(0, 64), String(ri.uid), calleeName || null, "in", day, Math.floor(Date.now() / 1e3), calleeName || null).run();
+    return { ok: true };
+  }
   await env.DB.prepare(`INSERT INTO contact_calls (ns_record_id, caller_id, callee_id, callee_name, list_id, rec_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ns_record_id) DO UPDATE SET callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id`).bind(rid, String(ri.uid), calleeId || null, calleeName || null, b.list_id != null && b.list_id !== "" ? String(b.list_id) : null, day, Math.floor(Date.now() / 1e3)).run();
+    ON CONFLICT(ns_record_id) DO UPDATE SET caller_id = excluded.caller_id, callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id, dir = NULL, caller_name = NULL`).bind(rid, String(ri.uid), calleeId || null, calleeName || null, b.list_id != null && b.list_id !== "" ? String(b.list_id) : null, day, Math.floor(Date.now() / 1e3)).run();
   return { ok: true };
 }
 __name(contactCallTrainerSet, "contactCallTrainerSet");
@@ -26894,7 +27041,8 @@ async function contactCallsLookup(env, qs) {
     record_id: r.ns_record_id,
     date: r.rec_date,
     caller_id: r.caller_id,
-    caller_name: names[r.caller_id] || null,
+    caller_name: names[r.caller_id] || r.caller_name || null,
+    dir: r.dir || null,
     callee_id: r.callee_id,
     callee_name: r.callee_name,
     list_id: r.list_id,
