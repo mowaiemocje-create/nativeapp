@@ -5680,7 +5680,7 @@ var worker_default = {
     if (/(^|\.)nowamowa\.com$/i.test(url.hostname) && !/^ask\./i.test(url.hostname)) return fetch(request);
     devNote(request, url);
     if (url.pathname === "/yt/playlist") return ytPlaylist(url, env);
-    if (url.pathname === "/dopytanie" || url.pathname === "/dopytanie/save") return handleFuPublic(request, env, ctx, url);
+    if (url.pathname === "/dopytanie" || url.pathname === "/dopytanie/save" || url.pathname === "/dopytanie/audio") return handleFuPublic(request, env, ctx, url);
     if (url.pathname.startsWith("/surveys/followup")) return handleFollowup(request, env, ctx, url);
     if (url.pathname.startsWith("/dev/")) return handleDev(request, env, ctx, url);
     if (/^ask\./i.test(url.hostname)) {
@@ -6868,7 +6868,7 @@ var worker_default = {
             return [];
           }
         }, "q");
-        const ck = new Request("https://today.cache/v4/" + d), cache = caches.default;
+        const ck = new Request("https://today.cache/v6/" + d), cache = caches.default;
         let base = null;
         if (!url.searchParams.get("fresh")) {
           const hit = await cache.match(ck);
@@ -6876,11 +6876,12 @@ var worker_default = {
         }
         if (!base) {
           const cand = /* @__PURE__ */ new Set();
+          for (const r of await q("SELECT DISTINCT sid FROM cd_entry WHERE day BETWEEN ? AND ?", add(d, -14), d)) if (/^[0-9a-f-]{8,40}$/i.test(String(r.sid))) cand.add(String(r.sid));
           try {
             const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
             await pg.connect();
             try {
-              for (const r of (await pg.query(`SELECT DISTINCT student_id::text AS uid FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id IS NOT NULL AND ((date::date BETWEEN $1::date AND $2::date) OR (created_at::date BETWEEN $1::date AND $3::date)) LIMIT 60`, [add(d, -21), add(d, 3), add(d, 2)])).rows) cand.add(r.uid);
+              for (const r of (await pg.query(`SELECT student_id::text AS uid FROM visit_dates vd WHERE (to_jsonb(vd) ->> 'deleted_at') IS NULL AND student_id IS NOT NULL AND ((date::date BETWEEN $1::date AND $2::date) OR (created_at::date BETWEEN $1::date AND $3::date)) GROUP BY student_id ORDER BY MIN(ABS(date::date - $4::date)) LIMIT 150`, [add(d, -21), add(d, 3), add(d, 2), d])).rows) cand.add(r.uid);
             } finally {
               try {
                 await pg.end();
@@ -6918,8 +6919,8 @@ var worker_default = {
             if (!n) return;
             RES.push({ id: null, to_email: c.email || "", student_name: c.name || "", start_date: String(c.start).slice(0, 10), days: n, days_src: "umowa", sys: "", kind: /upł|fluen/i.test(String(c.kind || "")) ? "fluency" : "", status: "umowa", ct_uid: c.uid });
           });
-          const people = [];
-          for (const uid of [...cand].slice(0, 45)) {
+          const people = [], gaps = [];
+          for (const uid of [...cand].slice(0, 140)) {
             let ci;
             try {
               ci = await courseInfo(env, uid);
@@ -6928,20 +6929,27 @@ var worker_default = {
             }
             const L = (ci.courses || []).filter((c) => !c.hidden).map(ciNoMoney);
             for (const c of L) {
-              const ds = (c.dates || []).map((x) => String(x).slice(0, 10)).sort();
-              let from, to, idx = -1;
+              const ds = [...new Set((c.dates || []).map((x) => String(x).slice(0, 10)))].sort();
+              let from, to, idx = -1, gap = null;
+              for (let k = 1; k < ds.length; k++) if (add(ds[k - 1], 2) === ds[k] && Math.abs(Date.parse(ds[k]) - Date.parse(d)) <= 21 * 864e5) gaps.push({ uid, created: c.created, sys: c.sys || "", missing: add(ds[k - 1], 1), after: k, of: ds.length, sunday: (/* @__PURE__ */ new Date(add(ds[k - 1], 1) + "T12:00:00Z")).getUTCDay() === 0 });
               if (ds.length) {
                 idx = ds.indexOf(d);
                 from = ds[0];
                 to = ds[ds.length - 1];
-                if (idx < 0) continue;
+                if (idx < 0) {
+                  const pi = ds.indexOf(add(d, -1));
+                  if (pi >= 0 && ds[pi + 1] === add(d, 1)) {
+                    idx = pi;
+                    gap = d;
+                  } else continue;
+                }
               } else {
                 from = c.cstart || c.stay && c.stay.from || c.fl_from || null;
                 to = c.cend || c.stay && c.stay.to || c.fl_to || (from && c.days ? add(from, Math.max(1, c.days) - 1) : from);
                 if (!from || d < String(from).slice(0, 10) || d > String(to || from).slice(0, 10)) continue;
                 idx = Math.round((Date.parse(d) - Date.parse(String(from).slice(0, 10))) / 864e5);
               }
-              people.push({ uid, created: c.created, sys: c.sys, no: c.no, kind: c.kind || c.m_kind || "", day: idx + 1, ndays: ds.length || c.days || null, from, to, courses: L });
+              people.push({ uid, created: c.created, sys: c.sys, no: c.no, kind: c.kind || c.m_kind || "", day: idx + 1, ndays: ds.length || c.days || null, from, to, gap, courses: L });
             }
           }
           const resDays = /* @__PURE__ */ __name((r) => {
@@ -6984,14 +6992,14 @@ var worker_default = {
             }
           }
           for (const p of people) if (p.uid && /^[0-9a-f-]{8,40}$/i.test(p.uid) && (Number(p.no) === 1 || /^BASIC/i.test(String(p.sys || "")))) await cdSeedFor(env, p.uid, d);
-          base = { people, res: RES };
+          base = { people, res: RES, gaps };
           if (people.length || cand.size) {
             const names = {};
             try {
               const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
               await pg.connect();
               try {
-                for (const u of (await pg.query(`SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, LOWER(COALESCE(email,'')) AS email FROM users WHERE id::text = ANY($1::text[])`, [people.map((p) => p.uid).filter(Boolean)])).rows) names[u.id] = u;
+                for (const u of (await pg.query(`SELECT id::text AS id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, LOWER(COALESCE(email,'')) AS email FROM users WHERE id::text = ANY($1::text[])`, [[...new Set(people.map((p) => p.uid).concat(gaps.map((g) => g.uid)).filter(Boolean))]])).rows) names[u.id] = u;
               } finally {
                 try {
                   await pg.end();
@@ -7003,6 +7011,9 @@ var worker_default = {
             people.forEach((p) => {
               p.name = (names[p.uid] || {}).name || p.name0 || "";
               p.email = (names[p.uid] || {}).email || p.email0 || "";
+            });
+            gaps.forEach((g) => {
+              g.name = (names[g.uid] || {}).name || "";
             });
           }
           await cache.put(ck, new Response(JSON.stringify(base), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=300" } }));
@@ -7050,7 +7061,7 @@ var worker_default = {
           } catch (e) {
           }
         }
-        return json({ ok: true, date: d, people: base.people.map((p) => Object.assign({}, p, { card: cards[p.uid + "|" + p.created] || null })), res: base.res, consults: cons.map((c) => ({ id: c.id, name: c.name, email: c.email, time: new Date(c.start_at * 1e3 + 36e5).toISOString().slice(11, 16), minutes: c.minutes, mode: c.mode, status: c.status })), calls });
+        return json({ ok: true, date: d, people: base.people.map((p) => Object.assign({}, p, { card: cards[p.uid + "|" + p.created] || null })), res: base.res, gaps: base.gaps || [], consults: cons.map((c) => ({ id: c.id, name: c.name, email: c.email, time: new Date(c.start_at * 1e3 + 36e5).toISOString().slice(11, 16), minutes: c.minutes, mode: c.mode, status: c.status })), calls });
       }
       if (url.pathname === "/course-tasks" || url.pathname.startsWith("/course-tasks/")) {
         const q = request.method === "POST" ? await request.json().catch(() => ({})) : {};
@@ -12815,21 +12826,52 @@ __name(nsDelGuard, "nsDelGuard");
 async function ytPlaylist(url, env) {
   const id = String(url.searchParams.get("list") || ""), H = { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600" };
   if (!/^PL2dR-L8izDa[\w-]{10,30}$/.test(id)) return new Response(JSON.stringify({ ok: false, error: "Nieznana playlista" }), { status: 400, headers: H });
-  const ck = "yt_pl_" + id;
+  const ck = "yt_pl2_" + id;
   try {
     const c = JSON.parse(await appSettingGet(env, ck) || "null");
     if (c && Date.now() - c.at < 6 * 36e5) return new Response(JSON.stringify({ ok: true, items: c.items }), { headers: H });
   } catch (e) {
   }
-  let items = [];
+  let items = [], diag = [];
+  const YH = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8", "Cookie": "CONSENT=YES+cb; SOCS=CAI" };
+  const unesc = /* @__PURE__ */ __name((t) => String(t || "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\\u0026/g, "&").replace(/\\"/g, '"').trim().slice(0, 140), "unesc");
   try {
-    const r = await fetch("https://www.youtube.com/feeds/videos.xml?playlist_id=" + id, { headers: { "User-Agent": "Mozilla/5.0" } }), x = await r.text();
+    const r = await fetch("https://www.youtube.com/feeds/videos.xml?playlist_id=" + id, { headers: YH }), x = await r.text();
+    diag.push("rss " + r.status);
     for (const e of x.split("<entry>").slice(1)) {
       const v = (e.match(/<yt:videoId>([\w-]{11})<\/yt:videoId>/) || [])[1], t = (e.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "";
-      if (v) items.push({ v, t: t.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim().slice(0, 140) });
+      if (v) items.push({ v, t: unesc(t) });
     }
   } catch (e) {
+    diag.push("rss err");
   }
+  if (!items.length) try {
+    const r = await fetch("https://www.youtube.com/playlist?list=" + id + "&hl=pl", { headers: YH }), x = await r.text();
+    diag.push("html " + r.status);
+    const seen = /* @__PURE__ */ new Set();
+    for (const part of x.split('"playlistVideoRenderer":{').slice(1)) {
+      const v = (part.match(/"videoId":"([\w-]{11})"/) || [])[1], t = (part.match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/) || part.match(/"title":\{"simpleText":"((?:[^"\\]|\\.)*)"/) || [])[1] || "";
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        items.push({ v, t: unesc(t) });
+      }
+    }
+    if (!items.length) for (const part of x.split('"lockupViewModel":{').slice(1)) {
+      const v = (part.match(/"contentId":"([\w-]{11})"/) || [])[1], t = (part.match(/"lockupMetadataViewModel":\{"title":\{"content":"((?:[^"\\]|\\.)*)"/) || part.match(/"title":\{"content":"((?:[^"\\]|\\.)*)"/) || [])[1] || "";
+      if (v && !items.some((i) => i.v === v)) items.push({ v, t: unesc(t) });
+    }
+    if (!items.length) {
+      const seen2 = /* @__PURE__ */ new Set();
+      for (const m of x.matchAll(/"videoId":"([\w-]{11})"/g)) if (!seen2.has(m[1])) {
+        seen2.add(m[1]);
+        items.push({ v: m[1], t: "" });
+      }
+      items = items.slice(0, 40);
+    }
+  } catch (e) {
+    diag.push("html err");
+  }
+  if (!items.length) return new Response(JSON.stringify({ ok: true, items: [], diag }), { headers: Object.assign({}, H, { "Cache-Control": "no-store" }) });
   if (items.length) {
     try {
       await appSettingSet(env, ck, JSON.stringify({ at: Date.now(), items }));
@@ -12862,6 +12904,34 @@ async function handleFollowup(request, env, ctx, url) {
   if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
   await fuTable(env);
   const P = url.pathname, now = Math.floor(Date.now() / 1e3), body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+  if (P === "/surveys/followup/audio" && request.method === "GET") {
+    const r = await env.DB.prepare("SELECT answers FROM sv_followup WHERE id = ?").bind(String(url.searchParams.get("id") || "")).first();
+    let A = {};
+    try {
+      A = JSON.parse((r || {}).answers || "{}");
+    } catch (e) {
+    }
+    const k = A["rec_" + (Number(url.searchParams.get("i")) || 0)];
+    if (!k) return json({ error: "Brak nagrania" }, 404);
+    const o = await env.RECORDINGS.get(k);
+    if (!o) return json({ error: "Brak pliku" }, 404);
+    return new Response(o.body, { headers: { "Content-Type": (o.httpMetadata || {}).contentType || "audio/webm", "Cache-Control": "private, max-age=600" } });
+  }
+  if (P.startsWith("/surveys/followup/links")) {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS sv_links (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, sv_key TEXT, url TEXT, title TEXT, by_email TEXT, at INTEGER)").run();
+    const em = String(url.searchParams.get("email") || body.email || "").trim().toLowerCase().slice(0, 160), key = String(url.searchParams.get("key") || body.key || "").slice(0, 200);
+    if (P === "/surveys/followup/links/add" && request.method === "POST") {
+      const u = String(body.url || "").trim().slice(0, 600);
+      if (!/^https?:\/\/\S+$/i.test(u)) return json({ error: "Wklej pe\u0142ny link (https://\u2026)" }, 400);
+      if (!em && !key) return json({ error: "Brak osoby" }, 400);
+      await env.DB.prepare("INSERT INTO sv_links (email, sv_key, url, title, by_email, at) VALUES (?,?,?,?,?,?)").bind(em, key, u, String(body.title || "").trim().slice(0, 160), String(who.email || "").toLowerCase(), now).run();
+    } else if (P === "/surveys/followup/links/delete" && request.method === "POST") {
+      if (!who.admin) return json({ error: "Usuwa tylko admin" }, 403);
+      await env.DB.prepare("DELETE FROM sv_links WHERE id = ?").bind(Number(body.id) || 0).run();
+    }
+    const L = em || key ? (await env.DB.prepare("SELECT id, url, title, by_email, at FROM sv_links WHERE (email = ? AND email <> '') OR (sv_key = ? AND sv_key <> '') ORDER BY at DESC LIMIT 50").bind(em, key).all()).results || [] : [];
+    return json({ ok: true, links: L });
+  }
   if (P === "/surveys/followup" && request.method === "GET") {
     const em = String(url.searchParams.get("email") || "").trim().toLowerCase(), key = String(url.searchParams.get("key") || "");
     if (!em && !key) return json({ error: "Brak osoby" }, 400);
@@ -12915,30 +12985,96 @@ var FU_TXT = {
   cs: ["N\u011Bkolik ot\xE1zek po konzultaci", "D\u011Bkujeme za rozhovor. Odpov\u011Bz pros\xEDm na n\u011Bkolik dopl\u0148uj\xEDc\xEDch ot\xE1zek \u2014 pomohou n\xE1m l\xE9pe p\u0159ipravit tv\u016Fj tr\xE9nink.", "Odeslat odpov\u011Bdi", "\u2705 D\u011Bkujeme! Odpov\u011Bdi jsou ulo\u017Een\xE9. M\u016F\u017Ee\u0161 je je\u0161t\u011B opravit a odeslat znovu.", "Odkaz vypr\u0161el nebo je neplatn\xFD.", "Ukl\xE1d\xE1m\u2026", "Nepoda\u0159ilo se ulo\u017Eit \u2014 zkus to znovu."],
   en: ["A few questions after the consultation", "Thank you for the conversation. Please answer a few more questions \u2014 they will help us prepare your training.", "Send answers", "\u2705 Thank you! Your answers are saved. You can still edit and send them again.", "This link has expired or is invalid.", "Saving\u2026", "Could not save \u2014 please try again."]
 };
+var FU_REC = {
+  pl: ["Nagraj", "Zatrzymaj", "Wysy\u0142am nagranie\u2026", "Nagranie wys\u0142ane", "Nagraj ponownie", "komentarz (nie musisz pisa\u0107)", "Nie uda\u0142o si\u0119 wys\u0142a\u0107 \u2014 nagraj jeszcze raz", "Brak dost\u0119pu do mikrofonu \u2014 zezw\xF3l w przegl\u0105darce", "\u25B6 Zacznij quiz", "Pytanie", "Odpowiadasz za", "\u{1F399} M\xF3w!", "Dalej \u25B6", "Koniec \u2014 wysy\u0142am nagranie\u2026", "Pytania pojawiaj\u0105 si\u0119 po kolei. Masz 3 sekundy, potem odpowiadasz na g\u0142os. Nagrywa si\u0119 ca\u0142y quiz.", "\u{1F4F9} nagrywaj te\u017C wideo (kamera telefonu)", "start po", "brak odpowiedzi", "odpowied\u017A", "\u015Aredni czas do rozpocz\u0119cia odpowiedzi:"],
+  sk: ["Nahra\u0165", "Zastavi\u0165", "Posielam nahr\xE1vku\u2026", "Nahr\xE1vka odoslan\xE1", "Nahra\u0165 znova", "koment\xE1r (nemus\xED\u0161 p\xEDsa\u0165)", "Nepodarilo sa odosla\u0165 \u2014 nahraj e\u0161te raz", "Bez pr\xEDstupu k mikrof\xF3nu \u2014 povo\u013E v prehliada\u010Di", "\u25B6 Za\u010Da\u0165 kv\xEDz", "Ot\xE1zka", "Odpoved\xE1\u0161 o", "\u{1F399} Hovor!", "\u010Ealej \u25B6", "Koniec \u2014 posielam nahr\xE1vku\u2026", "Ot\xE1zky sa zobrazuj\xFA postupne. M\xE1\u0161 3 sekundy, potom odpoved\xE1\u0161 nahlas. Nahr\xE1va sa cel\xFD kv\xEDz.", "\u{1F4F9} nahr\xE1va\u0165 aj video (kamera telef\xF3nu)", "\u0161tart po", "bez odpovede", "odpove\u010F", "Priemern\xFD \u010Das do za\u010Diatku odpovede:"],
+  cs: ["Nahr\xE1t", "Zastavit", "Pos\xEDl\xE1m nahr\xE1vku\u2026", "Nahr\xE1vka odesl\xE1na", "Nahr\xE1t znovu", "koment\xE1\u0159 (nemus\xED\u0161 ps\xE1t)", "Nepoda\u0159ilo se odeslat \u2014 nahraj je\u0161t\u011B jednou", "Bez p\u0159\xEDstupu k mikrofonu \u2014 povol v prohl\xED\u017Ee\u010Di", "\u25B6 Za\u010D\xEDt kv\xEDz", "Ot\xE1zka", "Odpov\xEDd\xE1\u0161 za", "\u{1F399} Mluv!", "D\xE1l \u25B6", "Konec \u2014 pos\xEDl\xE1m nahr\xE1vku\u2026", "Ot\xE1zky se zobrazuj\xED postupn\u011B. M\xE1\u0161 3 sekundy, pak odpov\xEDd\xE1\u0161 nahlas. Nahr\xE1v\xE1 se cel\xFD kv\xEDz.", "\u{1F4F9} nahr\xE1vat i video (kamera telefonu)", "start po", "bez odpov\u011Bdi", "odpov\u011B\u010F", "Pr\u016Fm\u011Brn\xFD \u010Das do za\u010D\xE1tku odpov\u011Bdi:"],
+  en: ["Record", "Stop", "Sending recording\u2026", "Recording sent", "Record again", "comment (optional)", "Could not send \u2014 please record again", "No microphone access \u2014 allow it in the browser", "\u25B6 Start the quiz", "Question", "You answer in", "\u{1F399} Speak!", "Next \u25B6", "Done \u2014 sending the recording\u2026", "Questions appear one by one. You get 3 seconds, then answer out loud. The whole quiz is recorded.", "\u{1F4F9} also record video (phone camera)", "started after", "no answer", "answer", "Average time to start answering:"]
+};
 async function handleFuPublic(request, env, ctx, url) {
   await fuTable(env);
   const H = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" }, now = Math.floor(Date.now() / 1e3);
   if (url.pathname === "/dopytanie/save" && request.method === "POST") {
     const b = await request.json().catch(() => ({})), r2 = await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(String(b.t || "").slice(0, 40)).first();
     if (!r2 || now - (r2.sent_at || r2.created_at || 0) > 30 * 86400) return json({ error: "expired" }, 404);
-    const Q = JSON.parse(r2.questions || "[]"), A = {};
+    const Q = JSON.parse(r2.questions || "[]"), A = {}, old = (() => {
+      try {
+        return JSON.parse(r2.answers || "{}");
+      } catch (e) {
+        return {};
+      }
+    })();
     Q.forEach((q, i) => {
       const v2 = String((b.answers || {})[i] || "").slice(0, 4e3);
       if (v2.trim()) A[i] = v2;
+      if (old["rec_" + i]) A["rec_" + i] = old["rec_" + i];
     });
+    await env.DB.prepare("UPDATE sv_followup SET answers = ?, answered_at = ?, status = 'answered' WHERE id = ?").bind(JSON.stringify(A), now, r2.id).run();
+    return json({ ok: true });
+  }
+  if (url.pathname === "/dopytanie/audio" && request.method === "POST") {
+    const id = String(url.searchParams.get("t") || "").slice(0, 40), i = Math.max(0, Math.min(40, Number(url.searchParams.get("i")) || 0)), r2 = await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(id).first();
+    if (!r2 || now - (r2.sent_at || r2.created_at || 0) > 30 * 86400) return json({ error: "expired" }, 404);
+    const ct = String(request.headers.get("Content-Type") || "audio/webm").slice(0, 60), isV = /^video\//i.test(ct), buf = await request.arrayBuffer();
+    if (!buf.byteLength || buf.byteLength > (isV ? 95e6 : 25e6)) return json({ error: "Za du\u017Cy albo pusty plik" }, 400);
+    const ext = isV ? /mp4/.test(ct) ? "mp4" : "webm" : /mp4|m4a|aac/.test(ct) ? "m4a" : /ogg/.test(ct) ? "ogg" : /wav/.test(ct) ? "wav" : "webm", key = "dopytanie/" + r2.id + "/" + i + "-" + now + (isV ? "-v" : "") + "." + ext;
+    await env.RECORDINGS.put(key, buf, { httpMetadata: { contentType: ct } });
+    const A = (() => {
+      try {
+        return JSON.parse(r2.answers || "{}");
+      } catch (e) {
+        return {};
+      }
+    })();
+    A["rec_" + i] = key;
     await env.DB.prepare("UPDATE sv_followup SET answers = ?, answered_at = ?, status = 'answered' WHERE id = ?").bind(JSON.stringify(A), now, r2.id).run();
     return json({ ok: true });
   }
   const t = String(url.searchParams.get("t") || "").slice(0, 40), r = t ? await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(t).first() : null, T = FU_TXT[r && r.lang || "pl"] || FU_TXT.pl;
   if (!r || now - (r.sent_at || r.created_at || 0) > 30 * 86400) return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;padding:30px;text-align:center">' + T[4] + "</body>", { status: 404, headers: H });
-  const v = fuView(r), first = String(v.name || "").split(/\s+/)[0] || "";
+  const v = fuView(r), first = String(v.name || "").split(/\s+/)[0] || "", pv = url.searchParams.get("preview") === "1", R = FU_REC[r && r.lang || "pl"] || FU_REC.pl;
   return new Response(`<!doctype html><html lang="${r.lang || "pl"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nowa Mowa \u2014 ${escHtmlW(T[0])}</title>
-<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;color:#2B2520}.w{max-width:640px;margin:0 auto;padding:20px 16px 60px}h1{font-size:21px;margin:6px 0}p.l{color:#6B6157;font-size:15px}.q{background:#fff;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.06);padding:14px 16px;margin:12px 0}.q b{display:block;font-size:15.5px;margin-bottom:8px}textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;font-size:15px;padding:10px;border:1px solid #DCCFB8;border-radius:10px}button{width:100%;font-size:17px;padding:13px;border:0;border-radius:12px;background:#E8820C;color:#fff;font-weight:700;margin-top:10px}.m{text-align:center;margin-top:10px;font-size:14px;min-height:20px}</style></head><body><div class="w">
-<div style="font-weight:800;color:#E8820C">Nowa Mowa</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " : ""}${escHtmlW(T[1])}</p>
-${v.questions.map((q, i) => `<div class="q"><b>${i + 1}. ${escHtmlW(q)}</b><textarea data-i="${i}">${escHtmlW(v.answers[i] || "")}</textarea></div>`).join("")}
-<button id="b">${escHtmlW(T[2])}</button><div class="m" id="m"></div></div><script>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;color:#2B2520}.w{max-width:640px;margin:0 auto;padding:20px 16px 60px}h1{font-size:21px;margin:6px 0}p.l{color:#6B6157;font-size:15px}.q{background:#fff;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.06);padding:14px 16px;margin:12px 0}.q b{display:block;font-size:15.5px;margin-bottom:8px}textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;font-size:15px;padding:10px;border:1px solid #DCCFB8;border-radius:10px}button{width:100%;font-size:17px;padding:13px;border:0;border-radius:12px;background:#E8820C;color:#fff;font-weight:700;margin-top:10px}.m{text-align:center;margin-top:10px;font-size:14px;min-height:20px}.rec{margin-bottom:8px}.rec .rb{background:#C0392B;margin:0;font-size:16px;padding:11px}.rec .rb.on{background:#555}.rs{font-size:14px;margin-top:6px;color:#2E7D4F}</style></head><body><div class="w">
+${pv ? '<div style="background:#FFF1C9;border:1px solid #E8C66A;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:14px">\u{1F441} <b>Podgl\u0105d dla trenera</b> \u2014 tak kursant zobaczy pytania. Odpowiedzi wpisane tutaj si\u0119 nie zapisz\u0105.</div>' : ""}<div style="font-weight:800;color:#E8820C">Nowa Mowa</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " + escHtmlW(T[1].charAt(0).toLowerCase() + T[1].slice(1)) : escHtmlW(T[1])}</p>
+${v.questions.map((q, i) => {
+    if (/^\s*🎯/.test(q)) {
+      const head = q.replace(/^\s*🎯\s*/, "").split(/:\s*/)[0], QQ = q.replace(/^\s*🎯[^:]*:\s*/, "").split(/\s*\|\s*/).map((x) => x.trim()).filter(Boolean);
+      return `<div class="q"><b>${i + 1}. \u{1F3AF} ${escHtmlW(head || "Quiz")}</b><div class="quiz" data-i="${i}" data-q="${escHtmlW(JSON.stringify(QQ))}"><p style="font-size:14px;color:#6B6157;margin:0 0 8px">${escHtmlW(R[14])} (${QQ.length})</p><div class="qz" style="display:none;text-align:center;padding:10px 0"><div class="qn" style="font-size:13px;color:#6B6157"></div><div class="qt" style="font-size:22px;font-weight:800;margin:8px 0"></div><div class="qc" style="font-size:17px;font-weight:700;color:#C0392B;min-height:24px"></div><div style="height:6px;background:#EEE;border-radius:4px;margin:8px 0"><div class="qb" style="height:6px;width:0;background:#E8820C;border-radius:4px"></div></div><button type="button" class="qx" style="background:#555;margin-top:4px">${escHtmlW(R[12])}</button></div><label style="display:flex;gap:8px;align-items:center;font-size:15px;margin:0 0 8px"><input type="checkbox" class="qv" style="width:22px;height:22px"> ${escHtmlW(R[15])}</label><video playsinline style="width:100%;max-height:320px;border-radius:10px;background:#000;display:none;margin-bottom:8px"></video><button type="button" class="rb qs">${escHtmlW(R[8])}</button><div class="rs">${v.answers["rec_" + i] ? "\u2705 " + escHtmlW(R[3]) : ""}</div><audio controls style="width:100%;display:none;margin-top:6px"></audio></div><textarea data-i="${i}" style="display:none">${escHtmlW(v.answers[i] || "")}</textarea></div>`;
+    }
+    const rec = /^\s*🎙/.test(q);
+    return `<div class="q"><b>${i + 1}. ${escHtmlW(q.replace(/^\s*🎙\s*/, "\u{1F399} "))}</b>${rec ? `<div class="rec" data-i="${i}"><button type="button" class="rb">\u23FA ${escHtmlW(R[0])}</button><div class="rs">${v.answers["rec_" + i] ? "\u2705 " + escHtmlW(R[3]) : ""}</div><audio controls style="width:100%;display:none;margin-top:6px"></audio></div>` : ""}<textarea data-i="${i}" ${rec ? 'style="min-height:50px" placeholder="' + escHtmlW(R[5]) + '"' : ""}>${escHtmlW(v.answers[i] || "")}</textarea></div>`;
+  }).join("")}
+<button id="b"${pv ? ' disabled title="podgl\u0105d"' : ""}>${escHtmlW(T[2])}</button><div class="m" id="m"></div></div><script>
 document.getElementById("b").onclick=function(){var b=this,m=document.getElementById("m"),A={};document.querySelectorAll("textarea").forEach(function(x){A[x.getAttribute("data-i")]=x.value});b.disabled=true;m.textContent=${JSON.stringify(T[5])};
 fetch("/dopytanie/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({t:${JSON.stringify(t)},answers:A})}).then(function(r){if(!r.ok)throw 0;m.textContent=${JSON.stringify(T[3])};b.disabled=false}).catch(function(){m.textContent=${JSON.stringify(T[6])};b.disabled=false})};
+(function(){var PV=${pv ? "true" : "false"},R=${JSON.stringify(R)},T0=${JSON.stringify(t)};
+document.querySelectorAll(".quiz").forEach(function(box){var QQ=JSON.parse(box.getAttribute("data-q")||"[]"),sb=box.querySelector(".qs"),st=box.querySelector(".rs"),au=box.querySelector("audio"),vp=box.querySelector("video"),cv=box.querySelector(".qv"),z=box.querySelector(".qz"),qn=box.querySelector(".qn"),qt=box.querySelector(".qt"),qc=box.querySelector(".qc"),qb=box.querySelector(".qb"),qx=box.querySelector(".qx"),ta=box.parentNode.querySelector("textarea");
+var sleep=function(ms){return new Promise(function(r){setTimeout(r,ms)})},fmt=function(s){s=Math.round(s);return Math.floor(s/60)+":"+String(s%60).padStart(2,"0")},sec=function(ms){return (ms/1000).toFixed(1).replace(".",",")+" s"};
+sb.onclick=async function(){var s=null,mr=null,ch=[],vid=!!(cv&&cv.checked),an=null,ac=null,buf=null;
+if(!PV){try{s=await navigator.mediaDevices.getUserMedia(vid?{audio:true,video:{facingMode:"user",width:{ideal:640},height:{ideal:480}}}:{audio:true})}catch(e){if(vid){try{s=await navigator.mediaDevices.getUserMedia({audio:true});vid=false}catch(e2){}}if(!s){st.textContent="\u26A0\uFE0F "+R[7];return}}
+var C=function(t){return MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(t)},ty=vid?(C("video/webm")?"video/webm":C("video/mp4")?"video/mp4":""):(C("audio/webm")?"audio/webm":C("audio/mp4")?"audio/mp4":"");
+mr=new MediaRecorder(s,Object.assign(ty?{mimeType:ty}:{},vid?{videoBitsPerSecond:600000,audioBitsPerSecond:64000}:{}));mr.ondataavailable=function(e){if(e.data&&e.data.size)ch.push(e.data)};mr.start(1000);
+if(vid&&vp){vp.srcObject=s;vp.muted=true;vp.style.display="block";vp.play().catch(function(){})}
+try{ac=new (window.AudioContext||window.webkitAudioContext)();var src=ac.createMediaStreamSource(s);an=ac.createAnalyser();an.fftSize=1024;src.connect(an);buf=new Float32Array(an.fftSize)}catch(e){an=null}}
+var rms=function(){if(!an)return 0;an.getFloatTimeDomainData(buf);var t=0;for(var j=0;j<buf.length;j++)t+=buf[j]*buf[j];return Math.sqrt(t/buf.length)};
+sb.style.display="none";if(cv)cv.parentNode.style.display="none";z.style.display="block";st.textContent="";var t0=Date.now(),marks=[],lat=[];
+for(var k=0;k<QQ.length;k++){qn.textContent=R[9]+" "+(k+1)+"/"+QQ.length;qt.textContent=QQ[k];qx.style.display="none";qb.style.width="0";var noise=[];
+for(var c=3;c>0;c--){qc.textContent=R[10]+" "+c+" s";for(var w=0;w<10;w++){noise.push(rms());await sleep(100)}}
+noise.sort(function(a,b){return a-b});var base=noise[Math.floor(noise.length/2)]||0,thr=Math.max(0.02,base*3),go=Date.now(),on=null,hit=0;
+qc.textContent=R[11];qx.style.display="inline-block";var nx=false;qx.onclick=function(){nx=true};
+for(var e=0;e<300&&!nx;e++){qb.style.width=(e/3)+"%";if(on===null&&an){if(rms()>thr){if(++hit>=2)on=Date.now()-go-50}else hit=0}await sleep(50)}
+var dur=(Date.now()-go)/1000;if(on!==null)lat.push(on);marks.push((k+1)+". "+QQ[k]+" \u2014 "+fmt((go-t0)/1000)+(an?(on!==null?" \xB7 "+R[16]+" "+sec(on):" \xB7 "+R[17]):"")+" \xB7 "+R[18]+" "+Math.round(dur)+" s")}
+if(lat.length){var avg=lat.reduce(function(a,b){return a+b},0)/lat.length;marks.unshift("\u23F1 "+R[19]+" "+sec(avg)+" ("+lat.length+"/"+QQ.length+")")}
+qt.textContent="";qn.textContent="";qx.style.display="none";qb.style.width="100%";qc.textContent=R[13];ta.value=marks.join("\\n");
+if(PV||!mr){z.style.display="none";sb.style.display="block";if(cv)cv.parentNode.style.display="block";st.textContent="\u{1F441} podgl\u0105d";return}
+mr.onstop=function(){s.getTracks().forEach(function(x){x.stop()});try{ac&&ac.close()}catch(e){}var bl=new Blob(ch,{type:mr.mimeType||(vid?"video/webm":"audio/webm")}),el=vid&&vp?vp:au;if(vp){vp.srcObject=null;vp.muted=false}el.src=URL.createObjectURL(bl);el.controls=true;el.style.display="block";z.style.display="none";sb.style.display="block";if(cv)cv.parentNode.style.display="block";sb.textContent="\u21BB "+R[8].replace(/^\u25B6\\s*/,"");st.textContent="\u23F3 "+R[2];
+fetch("/dopytanie/audio?t="+encodeURIComponent(T0)+"&i="+box.getAttribute("data-i"),{method:"POST",headers:{"Content-Type":bl.type||"audio/webm"},body:bl}).then(function(r){if(!r.ok)throw 0;st.textContent="\u2705 "+R[3];var A={};document.querySelectorAll("textarea").forEach(function(x){A[x.getAttribute("data-i")]=x.value});return fetch("/dopytanie/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({t:T0,answers:A})})}).catch(function(){st.textContent="\u26A0\uFE0F "+R[6]})};mr.stop()}});
+document.querySelectorAll(".rec").forEach(function(box){var b=box.querySelector(".rb"),st=box.querySelector(".rs"),au=box.querySelector("audio"),mr=null,ch=[],t0=0,tm=null;
+b.onclick=async function(){if(PV){st.textContent="\u{1F441} podgl\u0105d";return}if(mr&&mr.state==="recording"){mr.stop();return}
+try{var s=await navigator.mediaDevices.getUserMedia({audio:true});ch=[];var ty=MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("audio/webm")?"audio/webm":(MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("audio/mp4")?"audio/mp4":"");mr=new MediaRecorder(s,ty?{mimeType:ty}:{});
+mr.ondataavailable=function(e){if(e.data&&e.data.size)ch.push(e.data)};mr.onstop=function(){clearInterval(tm);s.getTracks().forEach(function(x){x.stop()});b.classList.remove("on");b.textContent="\u23FA "+R[4];var bl=new Blob(ch,{type:mr.mimeType||"audio/webm"});au.src=URL.createObjectURL(bl);au.style.display="block";st.textContent="\u23F3 "+R[2];
+fetch("/dopytanie/audio?t="+encodeURIComponent(T0)+"&i="+box.getAttribute("data-i"),{method:"POST",headers:{"Content-Type":bl.type||"audio/webm"},body:bl}).then(function(r){if(!r.ok)throw 0;st.textContent="\u2705 "+R[3]}).catch(function(){st.textContent="\u26A0\uFE0F "+R[6]})};
+mr.start();t0=Date.now();b.classList.add("on");tm=setInterval(function(){b.textContent="\u23F9 "+R[1]+" ("+Math.round((Date.now()-t0)/1000)+" s)"},500);b.textContent="\u23F9 "+R[1]}catch(e){st.textContent="\u26A0\uFE0F "+R[7]}}})})();
 <\/script></body></html>`, { headers: H });
 }
 __name(handleFuPublic, "handleFuPublic");
@@ -23869,7 +24005,7 @@ async function svList(env) {
   }
   try {
     await ofTables(env);
-    for (const x of (await env.DB.prepare("SELECT id, LOWER(to_email) AS e, start_date, deposit_at, sent_at, remind_at FROM course_reminders WHERE COALESCE(cancelled, 0) = 0").all()).results || []) {
+    for (const x of (await env.DB.prepare("SELECT id, LOWER(to_email) AS e, start_date, deposit_at, sent_at, remind_at, status FROM course_reminders WHERE COALESCE(cancelled, 0) = 0").all()).results || []) {
       const b = book[x.e];
       if (!b || x.start_date > b.start_date) book[x.e] = x;
     }
@@ -26273,7 +26409,9 @@ async function cdTables(env) {
     "CREATE TABLE IF NOT EXISTS cd_tnote (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, text TEXT, goal TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
     "CREATE TABLE IF NOT EXISTS cd_seed (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, at INTEGER, PRIMARY KEY (sid, who, day))",
     "CREATE TABLE IF NOT EXISTS cd_pages (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, book TEXT, pages TEXT, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
-    "CREATE TABLE IF NOT EXISTS cd_read (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))"
+    "CREATE TABLE IF NOT EXISTS cd_read (sid TEXT NOT NULL, who TEXT NOT NULL, day TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (sid, who, day))",
+    /* 🎧 słuchanie nagrań z dziennika (lektor, emocje): kiedy, ile razy, jak długo faktycznie grało */
+    "CREATE TABLE IF NOT EXISTS cd_play (sess TEXT PRIMARY KEY, sid TEXT NOT NULL, who TEXT, day TEXT, list TEXT, video TEXT, title TEXT, started INTEGER, secs INTEGER, open_secs INTEGER, at INTEGER)"
   ];
   for (const s of q) await env.DB.prepare(s).run();
 }
@@ -26306,7 +26444,16 @@ var CD_LIB0 = [
   ["task", "T", "Informacja w realnej sytuacji (kartka)", "Przeka\u017C informacj\u0119 w prawdziwej sytuacji za pomoc\u0105 kartki (np. w sklepie).", "kartka"],
   ["task", "T", "Pro\u015Bba lub potrzeba bez u\u017Cycia g\u0142osu", "Zakomunikuj pro\u015Bb\u0119 lub potrzeb\u0119 gestem albo na kartce.", "gest"],
   ["task", "T", "Zam\xF3wienie jedzenia", "Zam\xF3w jedzenie w realnej sytuacji sposobem ustalonym z trenerem.", "g\u0142os"],
-  ["task", "T", "Pierwsze s\u0142owa w realnej sytuacji", "U\u017Cyj pierwszych s\u0142\xF3w nowym sposobem w prostej, prawdziwej sytuacji.", "g\u0142os"]
+  ["task", "T", "Pierwsze s\u0142owa w realnej sytuacji", "U\u017Cyj pierwszych s\u0142\xF3w nowym sposobem w prostej, prawdziwej sytuacji.", "g\u0142os"],
+  /* ➕ zadania dodatkowe (kartka, WhatsApp, odwaga) — te same co w karcie zadań trenera */
+  ["task", "T", "Nagraj samog\u0142oski i wy\u015Blij na WhatsAppie", "Nagraj samog\u0142oski i wy\u015Blij komu\u015B na WhatsAppie z podpisem: \u201EDzi\u015B \u0107wicz\u0119 w ten spos\xF3b samog\u0142oski\u201D.", "nagranie"],
+  ["task", "T", "Autoprezentacja na systemie sylabowym (\u22122) \u2014 nagraj i wy\u015Blij", "Nagraj autoprezentacj\u0119 na systemie sylabowym (\u22122) i wy\u015Blij z podpisem: \u201ETo moja prezentacja na systemie sylabowym (\u22122)\u201D.", "nagranie"],
+  ["task", "T", "Przywitaj si\u0119 i po\u017Cegnaj przez kartk\u0119", "Przywitaj si\u0119 i po\u017Cegnaj z kim\u015B za pomoc\u0105 kartki.", "kartka"],
+  ["task", "T", "Zakupy w sklepie przez kartk\u0119", "Kup cokolwiek w sklepie za pomoc\u0105 kartki. Rozmowa z kim\u015B obcym = dodatkowe punkty odwagi.", "kartka"],
+  ["task", "T", "Nagraj zlepki i wy\u015Blij", "Nagraj przyk\u0142ady zlepk\xF3w i wy\u015Blij z podpisem: \u201ETak \u0107wicz\u0119 po\u0142\u0105czenia\u201D.", "nagranie"],
+  ["task", "T", "Symulacja zakup\xF3w przez telefon", "Napisz do kogo\u015B z pro\u015Bb\u0105 o \u0107wiczenie: Ty dzwonisz, ta osoba gra sprzedawc\u0119. Napisz jej, jak\u0105 rol\u0119 ma odegra\u0107.", "telefon"],
+  ["task", "T", "Autoprezentacja na systemie zlepkowym \u2014 nagraj i wy\u015Blij", "Nagraj autoprezentacj\u0119 na systemie zlepkowym i wy\u015Blij.", "nagranie"],
+  ["task", "T", "Zadzwo\u0144 do innego kursanta z autoprezentacj\u0105", "Zadzwo\u0144 do innego kursanta i przedstaw si\u0119 nowym sposobem m\xF3wienia.", "telefon"]
 ];
 var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
 var CD_SET0 = [
@@ -26413,7 +26560,11 @@ async function cdCourse(env, sid, day) {
     const ci = await courseInfo(env, sid), CS = (ci.courses || []).filter((c) => !c.hidden && (c.dates || []).filter(Boolean).length).map((c) => ({ c, ds: (c.dates || []).filter(Boolean) })).sort((a, b) => a.ds[0].localeCompare(b.ds[0]));
     for (let k = 0; k < CS.length; k++) {
       const { c, ds } = CS[k];
-      const i = ds.indexOf(day);
+      let i = ds.indexOf(day);
+      if (i < 0) {
+        const pi = ds.indexOf(ofAddDays(day, -1));
+        if (pi >= 0 && ds[pi + 1] === ofAddDays(day, 1)) i = pi;
+      }
       if (i >= 0) {
         const pv = k > 0 ? CS[k - 1] : null;
         return { on: true, day: i + 1, of: ds.length, dates: ds, created: c.created, sys: c.m_sys || c.sys || "", skey: cdSysKey(c.m_sys || c.sys, c.no), first: c.no === 1 && !/refresh|kontynu/i.test(String(c.kind || "") + " " + String(c.m_sys || c.sys || "")), src: c.dates_src || "", prev: pv ? { dates: pv.ds, sys: pv.c.m_sys || pv.c.sys || "" } : null };
@@ -26432,7 +26583,12 @@ async function cdCourse(env, sid, day) {
 }
 __name(cdCourse, "cdCourse");
 async function cdLoad(env, sid, day, whoList) {
-  const items = (await env.DB.prepare("SELECT * FROM cd_item WHERE sid = ? AND day = ? ORDER BY ord, id").bind(sid, day).all()).results || [];
+  const items = ((await env.DB.prepare("SELECT * FROM cd_item WHERE sid = ? AND day = ? ORDER BY ord, id").bind(sid, day).all()).results || []).filter((x) => !/^\s*poże?gnanie ze star[ąa] mow[ąa]/i.test(String(x.name || "")));
+  let plays = [];
+  try {
+    plays = (await env.DB.prepare("SELECT who, list, video, title, started, secs, open_secs FROM cd_play WHERE sid = ? AND day = ? ORDER BY started").bind(sid, day).all()).results || [];
+  } catch (e) {
+  }
   const ids = items.map((x) => x.id), st = {};
   if (ids.length) for (const r of (await env.DB.prepare("SELECT * FROM cd_status WHERE item_id IN (" + ids.map(() => "?").join(",") + ")").bind(...ids).all()).results || []) (st[r.item_id] = st[r.item_id] || {})[r.who] = { status: r.status, note: r.note || "", together: !!r.together, at: r.at };
   const out = {};
@@ -26441,6 +26597,7 @@ async function cdLoad(env, sid, day, whoList) {
     const S = await env.DB.prepare("SELECT stage FROM cd_stage WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
     const mine = items.filter((x) => x.who === w || x.who === "pc"), PG = await env.DB.prepare("SELECT book, pages FROM cd_pages WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first();
     out[w] = { stage: S ? S.stage : null, pages: PG && PG.pages ? { book: PG.book, pages: PG.pages, title: (CD_BOOKS[PG.book] || {}).t || PG.book } : null, items: mine.map((x) => Object.assign({}, x, { st: (st[x.id] || {})[w] || null, st_other: x.who === "pc" ? (st[x.id] || {})[w === "p" ? "c" : "p"] || null : null })), entry: E ? JSON.parse(E.data || "{}") : {}, entry_at: E ? E.at : null, read_at: (await env.DB.prepare("SELECT at FROM cd_read WHERE sid = ? AND who = ? AND day = ?").bind(sid, w, day).first().catch(() => null) || {}).at || null };
+    out[w].plays = plays.filter((x) => (x.who || "p") === w);
     if (w === "p") out.p.partner = items.filter((x) => x.who === "c" && x.partner).map((x) => ({ id: x.id, name: x.name, partner: x.partner, st: (st[x.id] || {}).c || null }));
   }
   return out;
@@ -26577,6 +26734,15 @@ async function handleCd(request, env, url) {
       const s = String(body.status || "");
       if (!okS.includes(s)) return json({ error: "Z\u0142y status" }, 400);
       await env.DB.prepare("INSERT INTO cd_status (item_id, who, status, note, together, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(item_id, who) DO UPDATE SET status = excluded.status, note = excluded.note, together = excluded.together, at = excluded.at").bind(it.id, w, s, String(body.note || "").slice(0, 1e3), body.together ? 1 : 0, now).run();
+      return json({ ok: true });
+    }
+    if (P === "/cd/play" && request.method === "POST") {
+      const w = String(body.who || "p");
+      if (!whoOk(w)) return json({ error: "Brak dost\u0119pu" }, 403);
+      const sess = String(body.sess || "").slice(0, 40);
+      if (!/^[\w-]{8,40}$/.test(sess)) return json({ error: "Z\u0142a sesja" }, 400);
+      const secs = Math.max(0, Math.min(4 * 3600, Math.round(Number(body.secs) || 0))), open = Math.max(0, Math.min(6 * 3600, Math.round(Number(body.open) || 0)));
+      await env.DB.prepare("INSERT INTO cd_play (sess, sid, who, day, list, video, title, started, secs, open_secs, at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sess) DO UPDATE SET secs = MAX(cd_play.secs, excluded.secs), open_secs = MAX(cd_play.open_secs, excluded.open_secs), video = COALESCE(NULLIF(excluded.video, ''), cd_play.video), title = COALESCE(NULLIF(excluded.title, ''), cd_play.title), at = excluded.at").bind(sess, sid2, w, day, String(body.list || "").slice(0, 60), String(body.video || "").slice(0, 20), String(body.title || "").slice(0, 160), Number(body.started) || now, secs, open, now).run();
       return json({ ok: true });
     }
     if (P === "/cd/entry" && request.method === "POST") {
