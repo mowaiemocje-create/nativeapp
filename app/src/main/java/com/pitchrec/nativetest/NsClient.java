@@ -756,6 +756,24 @@ public class NsClient {
         }, cb);
     }
 
+    // PUT /records/{id} — tylko OPIS nagrania (pole description), bez pliku: trener widzi opis kursanta w panelu.
+    public static void setDescription(String token, String email, String recordId, String description, Callback cb) {
+        runAsync(() -> {
+            String boundary = "----PitchRec" + System.currentTimeMillis();
+            HttpURLConnection c = open("/records/" + recordId, "PUT", token, email);
+            String d = description == null ? "" : description;
+            long len = fieldLen(boundary, "id", recordId) + fieldLen(boundary, "description", d) + ("--" + boundary + "--\r\n").length();
+            c.setDoOutput(true); c.setFixedLengthStreamingMode(len);
+            c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            try (DataOutputStream out = new DataOutputStream(c.getOutputStream())) {
+                writeField(out, boundary, "id", recordId);
+                writeField(out, boundary, "description", d);
+                out.writeBytes("--" + boundary + "--\r\n");
+            }
+            return finish(c);
+        }, cb);
+    }
+
     // PUT /records/{id} — POPRAWKA istniejącego nagrania (bez dziennego limitu).
     public static void correctRecording(String token, String email, File file, String recordId, String categoryId, Callback cb) {
         runAsync(() -> {

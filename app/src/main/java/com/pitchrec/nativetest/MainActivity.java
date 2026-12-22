@@ -1502,6 +1502,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 if (!isFix) { rememberNsId(file, r.body); getSharedPreferences("app_settings", MODE_PRIVATE).edit().remove("ns_limit_day").apply(); CatLimits.sent(catId); }
                 Fx.saAsk(this, isFix ? meta.fixRecordId : nsIdOf(r.body)); // 🪞 samoocena techniki (gdy trener włączył)
                 ContactList.logCall(this, file.getName()); // 📞 do kogo dzwonił — trener widzi
+                DescSync.push(this, nsToken(), nsEmail(), file.getName()); // 💬 opis nagrania → NS (trener widzi w panelu)
                 LocalTempo.announce(this, file.getName()); // serwer poczeka na tekst z telefonu
                 LocalTempo.sync(this, file.getName()); // 📱 tekst z telefonu → baza tekstów
                 setStatus(isFix ? L.t("☁✓ Poprawka wysłana! Czeka na ocenę trenera.") : L.t("☁✓ NS: wysłano (") + L.cat(meta.cat) + ")");
@@ -1626,6 +1627,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 rememberNsId(f, r.body);
                 if (fm.fixRecordId.isEmpty()) CatLimits.sent(catId);
                 ContactList.logCall(this, f.getName()); // 📞 do kogo dzwonił — trener widzi
+                DescSync.push(this, nsToken(), nsEmail(), f.getName()); // 💬 opis nagrania → NS
                 LocalTempo.announce(this, f.getName()); // serwer poczeka na tekst z telefonu
                 LocalTempo.sync(this, f.getName()); // 📱 tekst z telefonu → baza tekstów
                 sendNext(todo, idx + 1, okCount + 1);
@@ -4120,6 +4122,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
         Translator.ensureRunning(this); // 📥 tryb tłumacza (konto trenera)
         if (isLoggedIn()) { Fx.saCheck(this, false, null); Fx.scCheckMine(this, false, null); } // 🪞 samoocena · 🗺 zgoda na mapę odwagi
         if (cdInDiary) { cdInDiary = false; cdBackAt = System.currentTimeMillis(); }
+        if (isLoggedIn()) DescSync.syncAll(this, nsToken(), nsEmail()); // 💬 opisy starszych nagrań → NS (raz na uruchomienie)
         if (isLoggedIn()) courseDiaryAuto(); // 📔 w dniu kursu dziennik kursu otwiera się sam (raz dziennie), niezależnie od zakładki
         refreshLock(); CatLimits.fetch(MainActivity.this, null); // 🚦 limity kategorii · 🔒 przerwa w treningu (trener wstrzymał aplikację)
         if (!badges.isEmpty()) { updateBadges(); TrainerWatch.check(this, null); }
