@@ -6659,8 +6659,11 @@ var worker_default = {
         if (url.pathname === "/offers/reminders/days" && request.method === "POST") {
           const d = body.days === "" || body.days == null ? null : Math.round(Number(body.days));
           if (d != null && !(d >= 1 && d <= 30)) return json({ error: "Liczba dni: od 1 do 30" }, 400);
+          const oldR = await env.DB.prepare("SELECT * FROM course_reminders WHERE id = ?").bind(Number(body.id) || 0).first();
           await env.DB.prepare("UPDATE course_reminders SET days = ? WHERE id = ?").bind(d, Number(body.id) || 0).run();
-          return json({ ok: true, days: d });
+          let gcal = null;
+          if (body.gcal && oldR && oldR.gcal_event_id) gcal = await ofFluGcalSync(env, oldR.id, Object.assign({}, oldR, { days: oldR.gcal_days || oldR.days }), true, who.email);
+          return json({ ok: true, days: d, gcal });
         }
         if (url.pathname === "/offers/reminders/cancel" && request.method === "POST") {
           await env.DB.prepare("UPDATE course_reminders SET cancelled = 1 WHERE id = ?").bind(Number(body.id) || 0).run();
@@ -8405,9 +8408,9 @@ var worker_default = {
         const pcVok = await vaultOk(env, url.searchParams.get("vault"));
         for (const r of await q("SELECT id, name, email, start_at, minutes, mode, status FROM consultations WHERE start_at BETWEEN ? AND ?", t0, t1))
           add(dOf(r.start_at), "consult", { id: r.id, name: r.name, email: String(r.email || "").toLowerCase(), txt: "konsultacja " + new Date(r.start_at * 1e3 + 36e5).toISOString().slice(11, 16) + (r.mode ? " \xB7 " + r.mode : "") + (r.status && r.status !== "ok" ? " \xB7 " + r.status : "") });
-        const R = await q("SELECT id, to_email, student_name, start_date, created_at, sent_at, deposit_at, deposit, paid_at, paid_total, price, currency, status, status_at, sys, kind, days FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND (created_at BETWEEN ? AND ? OR sent_at BETWEEN ? AND ? OR deposit_at BETWEEN ? AND ? OR paid_at BETWEEN ? AND ? OR status_at BETWEEN ? AND ? OR start_date BETWEEN ? AND ?)", t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, from, to);
+        const R = await q("SELECT id, to_email, student_name, start_date, created_at, sent_at, deposit_at, deposit, paid_at, paid_total, price, currency, status, status_at, sys, kind, days, gcal_days FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND (created_at BETWEEN ? AND ? OR sent_at BETWEEN ? AND ? OR deposit_at BETWEEN ? AND ? OR paid_at BETWEEN ? AND ? OR status_at BETWEEN ? AND ? OR start_date BETWEEN ? AND ?)", t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, from, to);
         for (const r of R) {
-          const b = { id: r.id, name: r.student_name, email: String(r.to_email || "").toLowerCase(), cur: r.currency || "PLN", sys: r.sys || "", days: r.days || null, kind: r.kind || "", rstart: r.start_date ? String(r.start_date).slice(0, 10) : "" };
+          const b = { id: r.id, name: r.student_name, email: String(r.to_email || "").toLowerCase(), cur: r.currency || "PLN", sys: r.sys || "", days: r.days || null, gdays: r.gcal_days || null, kind: r.kind || "", rstart: r.start_date ? String(r.start_date).slice(0, 10) : "" };
           if (r.created_at) add(dOf(r.created_at), "res_new", Object.assign({ txt: "rezerwacja kursu " + (r.start_date || ""), amt: pcVok ? r.price : null }, b));
           if (r.sent_at) add(dOf(r.sent_at), "res_sent", Object.assign({ txt: "wys\u0142ana rezerwacja" }, b));
           if (r.deposit_at) add(dOf(r.deposit_at), "deposit", Object.assign({ txt: "zadatek", amt: pcVok ? r.deposit : null }, b));
@@ -8424,6 +8427,11 @@ var worker_default = {
         }
         for (const r of await q("SELECT to_email, name, opened_at FROM offer_fb WHERE opened_at BETWEEN ? AND ?", t0, t1)) add(dOf(r.opened_at), "offer_open", { name: r.name, email: String(r.to_email || "").toLowerCase(), txt: "otworzy\u0142 ofert\u0119" });
         for (const r of await q("SELECT uid, kind, start, days, price, deposit, currency, name, email, at FROM course_contract WHERE at BETWEEN ? AND ?", t0, t1)) add(dOf(r.at), "contract", { uid: r.uid, name: r.name, email: String(r.email || "").toLowerCase(), txt: "umowa: " + r.kind + " od " + r.start + (r.days ? " \xB7 " + r.days + " dni" : ""), amt: r.price, cur: r.currency });
+        {
+          const f0 = new Date(Date.parse(from + "T12:00:00Z") - 40 * 864e5).toISOString().slice(0, 10);
+          for (const r of await q("SELECT uid, kind, start, end_date, days, days_max, name, email FROM course_contract WHERE start BETWEEN ? AND ?", f0, to))
+            E.push({ d: String(r.start).slice(0, 10), t: "ct_span", uid: r.uid, name: r.name, email: String(r.email || "").toLowerCase(), end: r.end_date ? String(r.end_date).slice(0, 10) : "", days: r.days || null, days_max: r.days_max || null, kind: r.kind || "", txt: "umowa: " + (r.kind || "kurs") + " " + r.start + (r.end_date ? "\u2013" + r.end_date : "") + (r.days ? " \xB7 " + r.days + " dni" : "") });
+        }
         const EM = {}, UN = {}, BD = [];
         try {
           const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
@@ -9466,6 +9474,57 @@ var worker_default = {
       }
       if (url.pathname.startsWith("/call-days/") && request.method === "POST") {
         return await handleCallDaysAction(request, env, url.pathname.slice("/call-days/".length));
+      }
+      if (url.pathname === "/rec-desc" && request.method === "POST") {
+        let body = {};
+        try {
+          body = await request.json();
+        } catch (e) {
+        }
+        const me = await coachStudentFromRequest(request, env, null, body);
+        if (!me || !me.id) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        const rid = String(body.record_id || "").trim();
+        if (!/^[0-9a-f-]{8,40}$/i.test(rid)) return json({ error: "Z\u0142e ID nagrania" }, 400);
+        try {
+          const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+          await pg.connect();
+          try {
+            const o = (await pg.query("SELECT user_id::text AS u FROM records WHERE id::text = $1", [rid])).rows[0];
+            if (o && o.u !== String(me.id)) return json({ error: "To nie Twoje nagranie" }, 403);
+          } finally {
+            try {
+              await pg.end();
+            } catch (e) {
+            }
+          }
+        } catch (e) {
+        }
+        const text = String(body.description || "").trim().slice(0, 2e3), meta = {};
+        for (const k of ["sys", "emotion", "special", "contact", "name", "place"]) if (body[k] != null && String(body[k]).trim()) meta[k] = String(body[k]).trim().slice(0, 200);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS rec_desc (record_id TEXT PRIMARY KEY, sid TEXT, text TEXT, meta TEXT, at INTEGER)").run();
+        if (!text && !Object.keys(meta).length) await env.DB.prepare("DELETE FROM rec_desc WHERE record_id = ?").bind(rid).run();
+        else await env.DB.prepare("INSERT OR REPLACE INTO rec_desc (record_id, sid, text, meta, at) VALUES (?,?,?,?,?)").bind(rid, String(me.id), text, JSON.stringify(meta), Math.floor(Date.now() / 1e3)).run();
+        return json({ ok: true });
+      }
+      if (url.pathname === "/rec-desc" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Tylko trener/admin" }, 403);
+        const ids = String(url.searchParams.get("ids") || "").split(",").map((x) => x.trim()).filter((x) => /^[0-9a-f-]{8,40}$/i.test(x)).slice(0, 300), out = {};
+        if (ids.length) {
+          try {
+            for (const r of (await env.DB.prepare(`SELECT record_id, text, meta, at FROM rec_desc WHERE record_id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results || []) {
+              let m = {};
+              try {
+                m = JSON.parse(r.meta || "{}");
+              } catch (e) {
+              }
+              out[r.record_id] = { text: r.text || "", meta: m, at: r.at };
+            }
+          } catch (e) {
+          }
+        }
+        return json({ ok: true, items: out });
       }
       if (url.pathname === "/contact-calls/log" && request.method === "POST") {
         let body = {};
@@ -26716,23 +26775,27 @@ var CD_LIB0 = [
 ];
 var cdIsDay = /* @__PURE__ */ __name((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || "")), "cdIsDay");
 var CD_SET0 = [
-  [1, "A", "Napinanie z ta\u015Bm\u0105 (Jacobson)", "Napinanie i rozlu\u017Anianie z ta\u015Bm\u0105, d\u0142o\u0144 na udzie (kotwica).", "", 0],
-  [1, "B", "Skanowanie cia\u0142a z lektorem", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "https://youtube.com/playlist?list=PL2dR-L8izDaF8KiYo8ubKiTum3hPjG_LO", 0],
-  [1, "C", "Wydychanie samog\u0142osek leniwych \u2014 3 pozycje", "Na siedz\u0105co, na stoj\u0105co i w ruchu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 0],
-  [1, "C", "Nagraj samog\u0142oski i wy\u015Blij w aplikacji", "Nagraj seri\u0119 samog\u0142osek i wy\u015Blij nagranie trenerowi przez aplikacj\u0119.", "", 0, "sam"],
-  [1, "D", "Samog\u0142oski z rezonansem i intonacj\u0105", "Trzy fazy: leniwa \u2192 rezonans \u2192 wyciszenie; intonacja w g\xF3r\u0119, w d\xF3\u0142 i p\u0142asko.", "", 0],
-  [1, "D", "Samog\u0142oski \u2014 kierunkowanie g\u0142osu", "Wydychaj samog\u0142oski do wybranego punktu albo osoby.", "", 0],
-  [2, "E", "Sylaby \u2014 kierunkowanie g\u0142osu", "Wydychaj sylaby do punktu albo osoby, z kotwic\u0105.", "", 0],
-  [2, "G", "System \u22122", "\u0106wiczenia na systemie \u22122 (zaznaczone strza\u0142ki).", "", 0],
-  [2, "H", "Autoprezentacja", "Podziel autoprezentacj\u0119 na sylaby i prze\u0107wicz.", "", 0],
-  [2, "H", "Nagranie tekstu dla znajomych lub rodziny", "Nagraj tekst i wy\u015Blij go znajomym albo rodzinie.", "", 0, "sam"],
-  [3, "E", "Zlepki dwusylabowe", "Zlepki dwusylabowe z odpowiedni\u0105 intonacj\u0105.", "", 0],
-  [3, "E", "Zlepki dwusylabowe z 3. palcem (1+1)", "Kciuk na pierwszej sylabie, 3. palec na drugiej.", "", 0],
-  [4, "E", "Zlepki trzysylabowe", "Zlepki trzysylabowe z intonacj\u0105.", "", 0],
-  [4, "H", "Zdania z 1, 2 i 3 zlepk\xF3w", "Uk\u0142adaj zdania z jednego, dw\xF3ch i trzech zlepk\xF3w sylabowych.", "", 0],
+  /* nazwy jak w panelu („🔁 Set”): jedno ćwiczenie = jedna pozycja, nie rozbijamy na części */
+  [1, "A", "\u0106wiczenie Jacobsona \u2014 napinanie i rozlu\u017Anianie cia\u0142a", "Napinaj i rozlu\u017Aniaj po kolei ca\u0142e cia\u0142o (z ta\u015Bm\u0105, d\u0142o\u0144 na udzie \u2014 kotwica).", "", 0],
+  [1, "B", "Skanowanie cia\u0142a", "W\u0142\u0105cz nagranie z lektorem i przejd\u017A skan ca\u0142ego cia\u0142a.", "https://youtube.com/playlist?list=PL2dR-L8izDaF8KiYo8ubKiTum3hPjG_LO", 0],
+  [1, "C", "Wydychanie", "Spokojny, d\u0142ugi wydech \u2014 na siedz\u0105co, na stoj\u0105co i w ruchu.", "", 0],
+  [1, "C", "Samog\u0142oski leniwe", "Samog\u0142oski na leniwym wydechu. Na przemian z rodzicem (je\u015Bli jest na kursie).", "", 0],
+  [1, "D", "Samog\u0142oski z rezonansem", "Trzy fazy: leniwa \u2192 rezonans \u2192 wyciszenie.", "", 0],
+  [1, "F", "Samog\u0142oski z intonacj\u0105", "Intonacja w g\xF3r\u0119, w d\xF3\u0142 i p\u0142asko.", "", 0],
+  [2, "G", "Sylaby z intonacj\u0105", "Sylaby z intonacj\u0105, z kotwic\u0105.", "", 0],
+  [2, "E", "System \u22122", "\u0106wiczenia na systemie \u22122 (zaznaczone strza\u0142ki).", "", 0],
+  [2, "E", "Autoprezentacja na systemie \u22122", "Autoprezentacja podzielona na sylaby, na systemie \u22122.", "", 0],
+  [3, "H", "Zlepki dwusylabowe", "Zlepki dwusylabowe z odpowiedni\u0105 intonacj\u0105.", "", 0],
+  [3, "H", "Zlepki z u\u017Cyciem palca akcentowego", "Kciuk na pierwszej sylabie, palec akcentowy na sylabie akcentowanej.", "", 0],
+  [4, "H", "Zlepki trzysylabowe", "Zlepki trzysylabowe z intonacj\u0105.", "", 0],
+  [4, "H", "Zlepki czterosylabowe", "Zlepki czterosylabowe z intonacj\u0105.", "", 0],
+  [4, "H", "Zdania", "Zdania z jednego, dw\xF3ch i trzech zlepk\xF3w.", "", 0],
   [5, "H", "G\u0142adkie przej\u015Bcia", "G\u0142adkie po\u0142\u0105czenia samog\u0142osek mi\u0119dzy wyrazami.", "", 0],
-  [5, "H", "Symulacje rozm\xF3w w sklepach", "Prze\u0107wicz dialog w sklepie, nagraj go, odegraj te\u017C rol\u0119 sprzedawcy.", "", 0],
-  [6, "H", "Autoprezentacja zlepkowa", "Autoprezentacja podzielona na zlepki, z sylabami akcentowymi.", "", 1]
+  [5, "H", "Intonacja V naprzemienna", "", "", 0],
+  [5, "H", "Symulacje", "Symulacje rozm\xF3w \u2014 Ty i druga osoba odgrywacie sytuacj\u0119.", "", 0],
+  [5, "H", "Symulacja w sklepach", "Prze\u0107wicz dialog w sklepie, nagraj go, odegraj te\u017C rol\u0119 sprzedawcy.", "", 0],
+  [5, "H", "Telefon do kogo\u015B z rodziny \u2014 symulacja w sklepie", "Zadzwo\u0144 do kogo\u015B z rodziny i popro\u015B, \u017Ceby odegra\u0142 sprzedawc\u0119: Ty robisz zakupy, on odpowiada.", "", 0, "sam"],
+  [6, "H", "Autoprezentacja", "Autoprezentacja podzielona na zlepki, z sylabami akcentowymi.", "", 1]
 ];
 async function cdSetList(env) {
   try {
@@ -27173,7 +27236,7 @@ async function handleCd(request, env, url) {
     }
     const w = ["p", "c", "pc"].includes(body.who) ? body.who : "p", f = /* @__PURE__ */ __name((k, n) => String(body[k] || "").slice(0, n), "f"), I = /* @__PURE__ */ __name((k) => body[k] === "" || body[k] == null || !isFinite(Number(body[k])) ? null : Math.max(0, Math.round(Number(body[k]))), "I");
     if (!f("name", 160).trim()) return json({ error: "Wpisz nazw\u0119" }, 400);
-    const vals = [w, body.kind === "task" ? "task" : "ex", f("cat", 4), f("name", 160).trim(), f("instr", 2e3), f("goal", 300), I("reps"), I("sets"), f("dur", 40), f("target", 80), ["zaj", "sam", "wsp"].includes(body.place) ? body.place : "sam", body.req ? 1 : 0, f("mode", 20), f("partner", 1e3), f("media", 400), f("note", 1e3)];
+    const vals = [w, body.kind === "task" ? "task" : "ex", f("cat", 4), f("name", 160).trim(), f("instr", 2e3), f("goal", 300), I("reps"), I("sets"), f("dur", 40), f("target", 80), ["zaj", "sam", "wsp", "set"].includes(body.place) ? body.place : "sam", body.req ? 1 : 0, f("mode", 20), f("partner", 1e3), f("media", 400), f("note", 1e3)];
     if (body.id) {
       await env.DB.prepare("UPDATE cd_item SET who=?, kind=?, cat=?, name=?, instr=?, goal=?, reps=?, sets=?, dur=?, target=?, place=?, req=?, mode=?, partner=?, media=?, note=?, by_email=?, at=? WHERE id = ? AND sid = ?").bind(...vals, who.email, now, Number(body.id), sid).run();
       return json({ ok: true, id: Number(body.id) });
