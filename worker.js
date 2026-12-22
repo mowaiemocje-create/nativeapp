@@ -5680,7 +5680,7 @@ var worker_default = {
     if (/(^|\.)nowamowa\.com$/i.test(url.hostname) && !/^ask\./i.test(url.hostname)) return fetch(request);
     devNote(request, url);
     if (url.pathname === "/yt/playlist") return ytPlaylist(url, env);
-    if (url.pathname === "/dopytanie" || url.pathname === "/dopytanie/save" || url.pathname === "/dopytanie/audio") return handleFuPublic(request, env, ctx, url);
+    if (url.pathname === "/dopytanie" || url.pathname === "/quiz" || url.pathname === "/quiz/" || url.pathname === "/more" || url.pathname === "/more/" || url.pathname === "/dopytanie/save" || url.pathname === "/dopytanie/audio") return handleFuPublic(request, env, ctx, url);
     if (url.pathname.startsWith("/surveys/followup")) return handleFollowup(request, env, ctx, url);
     if (url.pathname.startsWith("/dev/")) return handleDev(request, env, ctx, url);
     if (/^ask\./i.test(url.hostname)) {
@@ -6855,6 +6855,234 @@ var worker_default = {
           return json({ ok: true });
         }
         return json({ error: "Nieznana operacja" }, 404);
+      }
+      if (url.pathname === "/admin/ns-removed" || url.pathname === "/admin/ns-removed/restore") {
+        let b = {};
+        if (request.method === "POST") {
+          try {
+            b = await request.json();
+          } catch (e) {
+          }
+        }
+        const src = request.method === "POST" ? b : { ns_token: url.searchParams.get("ns_token"), ns_email: url.searchParams.get("ns_email"), ns_server: url.searchParams.get("ns_server") };
+        const who = await contactAuth(env, src.ns_token, src.ns_email, src.ns_server);
+        if (!who) return json({ error: "Zaloguj si\u0119 ponownie" }, 401);
+        if (!who.admin) return json({ error: "Tylko administrator" }, 403);
+        if (url.pathname === "/admin/ns-removed/restore" && request.method === "POST") {
+          const ids = (Array.isArray(b.ids) ? b.ids : []).map(String).filter((x) => /^[0-9a-f-]{8,40}$/i.test(x)).slice(0, 300);
+          if (!ids.length) return json({ error: "Nic nie zaznaczono" }, 400);
+          const grp = /^[0-9a-f-]{8,40}$/i.test(String(b.group || "")) ? String(b.group) : null, noGrp = b.group === "none";
+          let n = 0, g = 0;
+          const pw = new Client({ connectionString: env.HYPERDRIVE_STUDENT_SETUP.connectionString });
+          await pw.connect();
+          try {
+            n = (await pw.query("UPDATE users SET deleted_at = NULL WHERE id::text = ANY($1::text[]) AND role = 'student' AND deleted_at IS NOT NULL", [ids])).rowCount || 0;
+            if (noGrp) g = (await pw.query("UPDATE users SET students_group_id = NULL WHERE id::text = ANY($1::text[]) AND role = 'student'", [ids])).rowCount || 0;
+            else if (grp) g = (await pw.query("UPDATE users SET students_group_id = $2::uuid WHERE id::text = ANY($1::text[]) AND role = 'student'", [ids, grp])).rowCount || 0;
+            else {
+              try {
+                const R = (await env.DB.prepare(`SELECT sid, from_group FROM ns_group_removed WHERE sid IN (${ids.map(() => "?").join(",")}) ORDER BY at DESC`).bind(...ids).all()).results || [], seen = {};
+                for (const r of R) {
+                  if (seen[r.sid] || !r.from_group) continue;
+                  seen[r.sid] = 1;
+                  g += (await pw.query("UPDATE users SET students_group_id = $2::uuid WHERE id::text = $1 AND students_group_id IS NULL", [r.sid, r.from_group])).rowCount || 0;
+                }
+              } catch (e) {
+              }
+            }
+          } finally {
+            try {
+              await pw.end();
+            } catch (e) {
+            }
+          }
+          try {
+            await auditLog(env, ctx, request, who, "\u21A9 przywr\xF3cono kursant\xF3w w NS", ids.length + " os\xF3b", ids.join(",").slice(0, 900));
+          } catch (e) {
+          }
+          return json({ ok: true, restored: n, regrouped: g });
+        }
+        const days = Math.max(1, Math.min(400, Number(url.searchParams.get("days")) || 60)), since = Math.floor(Date.now() / 1e3) - days * 86400;
+        let deleted = [], nogroup = [], groups = [];
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          groups = (await pg.query("SELECT id::text AS id, name FROM students_groups ORDER BY name")).rows;
+          deleted = (await pg.query(`SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, u.email, u.country, u.deleted_at, u.students_group_id::text AS gid, g.name AS gname,
+              (SELECT MAX(r.created_at) FROM records r WHERE r.user_id = u.id) AS last_rec, (SELECT COUNT(*)::int FROM records r WHERE r.user_id = u.id) AS nrec
+            FROM users u LEFT JOIN students_groups g ON g.id = u.students_group_id WHERE u.role = 'student' AND u.deleted_at > now() - ($1::int * interval '1 day') ORDER BY u.deleted_at DESC LIMIT 500`, [days])).rows;
+          try {
+            nogroup = (await pg.query(`SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, u.email, u.country, (to_jsonb(u) ->> 'updated_at') AS updated_at,
+              (SELECT MAX(r.created_at) FROM records r WHERE r.user_id = u.id) AS last_rec, (SELECT COUNT(*)::int FROM records r WHERE r.user_id = u.id) AS nrec
+            FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL AND u.students_group_id IS NULL AND (to_jsonb(u) ->> 'updated_at')::timestamptz > now() - ($1::int * interval '1 day') ORDER BY (to_jsonb(u) ->> 'updated_at') DESC LIMIT 500`, [days])).rows;
+          } catch (e) {
+          }
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+        let nogroupAll = [], orphans = [], groupsInfo = [], fkInfo = [], czList = [], czErr = null;
+        try {
+          const pg2 = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+          await pg2.connect();
+          try {
+            try {
+              nogroupAll = (await pg2.query(`SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, u.email, u.country, u.created_at, (to_jsonb(u) ->> 'updated_at') AS updated_at,
+                (SELECT MAX(r.created_at) FROM records r WHERE r.user_id = u.id) AS last_rec, (SELECT COUNT(*)::int FROM records r WHERE r.user_id = u.id) AS nrec
+              FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL AND u.students_group_id IS NULL ORDER BY last_rec DESC NULLS LAST LIMIT 1000`)).rows;
+            } catch (e) {
+            }
+            try {
+              orphans = (await pg2.query(`SELECT r.user_id::text AS uid, COUNT(*)::int AS n, MIN(r.created_at) AS first, MAX(r.created_at) AS last FROM records r LEFT JOIN users u ON u.id = r.user_id WHERE u.id IS NULL GROUP BY r.user_id ORDER BY MAX(r.created_at) DESC LIMIT 300`)).rows;
+            } catch (e) {
+            }
+            try {
+              groupsInfo = (await pg2.query(`SELECT g.id::text AS id, g.name, (to_jsonb(g) ->> 'deleted_at') AS deleted_at, (to_jsonb(g) ->> 'updated_at') AS updated_at,
+                (SELECT COUNT(*)::int FROM users s WHERE s.students_group_id = g.id AND s.deleted_at IS NULL) AS n,
+                (SELECT string_agg(LOWER(t.email), ', ') FROM students_groups_users sgu JOIN users t ON t.id = sgu.user_id WHERE sgu.students_group_id = g.id) AS trainers
+              FROM students_groups g ORDER BY g.name`)).rows;
+            } catch (e) {
+            }
+            try {
+              czList = (await pg2.query(`SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, u.email, u.country, u.deleted_at, u.created_at, (to_jsonb(u) ->> 'updated_at') AS updated_at,
+                u.students_group_id::text AS gid, g.name AS gname, (SELECT string_agg(LOWER(t.email), ', ') FROM students_groups_users sgu JOIN users t ON t.id = sgu.user_id WHERE sgu.students_group_id = u.students_group_id) AS trainers,
+                (SELECT MAX(r.created_at) FROM records r WHERE r.user_id = u.id) AS last_rec, (SELECT COUNT(*)::int FROM records r WHERE r.user_id = u.id) AS nrec
+              FROM users u LEFT JOIN students_groups g ON g.id = u.students_group_id
+              WHERE u.role = 'student' AND (u.country ILIKE ANY (ARRAY['%czech%','%cze%','%\u010Desk%','%cesk%','cz','cs']) OR LOWER(u.email) LIKE '%.cz' OR g.name ILIKE ANY (ARRAY['%cz%','%czech%','%\u010Desk%','%mluv%']))
+              ORDER BY (to_jsonb(u) ->> 'updated_at') DESC NULLS LAST LIMIT 1500`)).rows;
+            } catch (e) {
+              czErr = String(e.message || e).slice(0, 200);
+            }
+            try {
+              fkInfo = (await pg2.query(`SELECT conrelid::regclass::text AS tbl, conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE contype = 'f' AND confrelid IN ('users'::regclass, 'students_groups'::regclass)`)).rows;
+            } catch (e) {
+            }
+          } finally {
+            try {
+              await pg2.end();
+            } catch (e) {
+            }
+          }
+        } catch (e) {
+        }
+        let gone = [];
+        try {
+          const known = {}, nm = {}, add = /* @__PURE__ */ __name((id, src2, t, name) => {
+            id = String(id || "").trim();
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return;
+            const k = known[id] || (known[id] = { id, src: {}, last: 0 });
+            k.src[src2] = (k.src[src2] || 0) + 1;
+            if (t && t > k.last) k.last = t;
+            if (name && !nm[id]) nm[id] = name;
+          }, "add");
+          const QQ = [
+            ["SELECT ns_student_id AS id, MAX(created_at) AS t, NULL AS n FROM record_transcript GROUP BY ns_student_id", "transkrypcje"],
+            ["SELECT ns_student_id AS id, MAX(created_at) AS t, MAX(student_name) AS n FROM call_days GROUP BY ns_student_id", "telefony"],
+            ["SELECT student_id AS id, MAX(at) AS t, NULL AS n FROM trainer_students GROUP BY student_id", "przypisania"],
+            ["SELECT sid AS id, MAX(at) AS t, NULL AS n FROM course_tasks GROUP BY sid", "karty zada\u0144"],
+            ["SELECT sid AS id, MAX(created_at) AS t, NULL AS n FROM cd_item GROUP BY sid", "dziennik kursu"],
+            ["SELECT ns_student_id AS id, MAX(created_at) AS t, NULL AS n FROM harm_credits GROUP BY ns_student_id", "harmonogram"],
+            ["SELECT caller_id AS id, MAX(created_at) AS t, NULL AS n FROM contact_calls GROUP BY caller_id", "rozmowy"],
+            ["SELECT callee_id AS id, MAX(created_at) AS t, MAX(callee_name) AS n FROM contact_calls GROUP BY callee_id", "rozmowy"],
+            ["SELECT uid AS id, MAX(at) AS t, NULL AS n FROM course_len GROUP BY uid", "kursy"],
+            ["SELECT ns_uid AS id, NULL AS t, MAX(name) AS n FROM legacy_leads WHERE ns_uid IS NOT NULL GROUP BY ns_uid", "stara baza"],
+            ["SELECT sid AS id, MAX(at) AS t, NULL AS n FROM ns_group_removed GROUP BY sid", "wypisani"]
+          ];
+          for (const [sql, src2] of QQ) {
+            try {
+              for (const r of (await env.DB.prepare(sql).all()).results || []) add(r.id, src2, Number(r.t) || 0, r.n);
+            } catch (e) {
+            }
+          }
+          const ids = Object.keys(known), have = /* @__PURE__ */ new Set();
+          if (ids.length) {
+            const pg3 = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+            await pg3.connect();
+            try {
+              for (let i = 0; i < ids.length; i += 2e3) for (const r of (await pg3.query("SELECT id::text AS id FROM users WHERE id::text = ANY($1::text[])", [ids.slice(i, i + 2e3)])).rows) have.add(r.id);
+            } finally {
+              try {
+                await pg3.end();
+              } catch (e) {
+              }
+            }
+          }
+          gone = ids.filter((id) => !have.has(id)).map((id) => ({ id, name: nm[id] || "", src: Object.keys(known[id].src).join(", "), last: known[id].last ? new Date(known[id].last * (known[id].last < 1e12 ? 1e3 : 1)).toISOString() : null })).sort((a, b2) => String(b2.last || "").localeCompare(String(a.last || ""))).slice(0, 1e3);
+        } catch (e) {
+        }
+        const q = /* @__PURE__ */ __name(async (sql, ...a) => {
+          try {
+            return (await env.DB.prepare(sql).bind(...a).all()).results || [];
+          } catch (e) {
+            return [];
+          }
+        }, "q");
+        const removedLog = await q("SELECT sid, from_group, group_name, by_email, at FROM ns_group_removed WHERE at > ? ORDER BY at DESC LIMIT 500", since);
+        const delLog = await q("SELECT at, method, path, src, email, ua FROM ns_del_log WHERE at > ? ORDER BY at DESC LIMIT 300", since);
+        const audit = await q("SELECT at, who, action, target, detail FROM access_log WHERE at > ? AND (action LIKE '%usun%' OR action LIKE '%wypisa%' OR action LIKE '%zablokowano%' OR action LIKE '%przywr%') ORDER BY at DESC LIMIT 300", since);
+        let lastBlock = null;
+        try {
+          lastBlock = JSON.parse(await appSettingGet(env, "ns_del_block_last") || "null");
+        } catch (e) {
+        }
+        return json({ ok: true, days, deleted, nogroup, nogroupAll, orphans, groupsInfo, fkInfo, czList, czErr, gone, groups, removedLog, delLog, audit, lastBlock });
+      }
+      if (url.pathname === "/today/bday-sent" && request.method === "POST") {
+        let b = {};
+        try {
+          b = await request.json();
+        } catch (e) {
+        }
+        const who = await contactAuth(env, b.ns_token, b.ns_email, b.ns_server);
+        if (!who || who.forbidden) return json({ error: "Brak dost\u0119pu" }, 401);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS bday_sent (uid TEXT NOT NULL, yr TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (uid, yr))").run();
+        const uid = String(b.uid || "").slice(0, 40), yr = String(b.yr || "").slice(0, 4);
+        if (!uid || !/^\d{4}$/.test(yr)) return json({ error: "Z\u0142e dane" }, 400);
+        if (b.off) await env.DB.prepare("DELETE FROM bday_sent WHERE uid = ? AND yr = ?").bind(uid, yr).run();
+        else await env.DB.prepare("INSERT OR REPLACE INTO bday_sent (uid, yr, by_email, at) VALUES (?,?,?,?)").bind(uid, yr, String(who.email || "").toLowerCase(), Math.floor(Date.now() / 1e3)).run();
+        return json({ ok: true });
+      }
+      if (url.pathname === "/today/birthdays" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: "Brak dost\u0119pu" }, 403);
+        const d = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("date") || "") ? url.searchParams.get("date") : new Date(Date.now() + 36e5).toISOString().slice(0, 10);
+        const mds = [];
+        for (let k = 0; k < 8; k++) mds.push(ofAddDays(d, k).slice(5, 10));
+        const me = String(who.email || "").toLowerCase(), mine = who.admin && url.searchParams.get("all") !== "0" ? null : me;
+        let out = [];
+        try {
+          const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+          await pg.connect();
+          try {
+            const rows = (await pg.query(`SELECT * FROM (SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, COALESCE(u.first_name,'') AS first, LOWER(COALESCE(u.email,'')) AS email, COALESCE(to_jsonb(u) ->> 'phone','') AS phone, COALESCE(u.country,'') AS country,
+                LEFT(COALESCE(to_jsonb(u) ->> 'birthdate', to_jsonb(u) ->> 'birth_date', to_jsonb(u) ->> 'birthday', ''), 10) AS b, u.students_group_id
+              FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL) x WHERE SUBSTRING(x.b, 6, 5) = ANY($1::text[])
+              AND EXISTS (SELECT 1 FROM visit_dates vd WHERE vd.student_id::text = x.id AND (to_jsonb(vd) ->> 'deleted_at') IS NULL AND vd.date::date BETWEEN ($3::date - 14) AND ($3::date + 14)) /* tylko kursanci w trakcie harmonogramu */
+              ${mine ? "AND x.students_group_id IN (SELECT sgu.students_group_id FROM students_groups_users sgu JOIN users t ON t.id = sgu.user_id WHERE LOWER(t.email) = $2)" : "AND $2::text IS NULL"}`, mine ? [mds, mine, d] : [mds, null, d])).rows;
+            out = rows.map((r) => ({ id: r.id, name: r.name, first: r.first, email: r.email, phone: r.phone, country: r.country, birth: r.b, md: r.b.slice(5, 10) }));
+          } finally {
+            try {
+              await pg.end();
+            } catch (e) {
+            }
+          }
+        } catch (e) {
+          return json({ ok: true, items: [], error: String(e.message || e).slice(0, 200) });
+        }
+        try {
+          await env.DB.prepare("CREATE TABLE IF NOT EXISTS bday_sent (uid TEXT NOT NULL, yr TEXT NOT NULL, by_email TEXT, at INTEGER, PRIMARY KEY (uid, yr))").run();
+          const yr = d.slice(0, 4), S = {};
+          for (const r of (await env.DB.prepare("SELECT uid, by_email, at FROM bday_sent WHERE yr = ?").bind(yr).all()).results || []) S[r.uid] = r;
+          out.forEach((x) => {
+            x.sent = S[x.id] || null;
+          });
+        } catch (e) {
+        }
+        out.sort((a, b) => mds.indexOf(a.md) - mds.indexOf(b.md) || a.name.localeCompare(b.name, "pl"));
+        return json({ ok: true, date: d, items: out });
       }
       if (url.pathname === "/today" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -12738,7 +12966,38 @@ async function nsFrontGate(request, env, ctx, url) {
 }
 __name(nsFrontGate, "nsFrontGate");
 async function nsDelGuard(request, env, P, src) {
-  const m = String(P || "").match(/^\/api\/v1\/(users|students|trainers)(?:\/([^/?#]+))?/i);
+  try {
+    if (request.method === "DELETE" || request.method !== "GET" && request.method !== "HEAD" && /\/(destroy|delete|remove)|archive|discard/i.test(P)) {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS ns_del_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, method TEXT, path TEXT, src TEXT, email TEXT, ua TEXT)").run();
+      await env.DB.prepare("INSERT INTO ns_del_log (at, method, path, src, email, ua) VALUES (?,?,?,?,?,?)").bind(Math.floor(Date.now() / 1e3), request.method, String(P || "").slice(0, 200), src, String(request.headers.get("Email") || "").toLowerCase().slice(0, 120), String(request.headers.get("User-Agent") || "").slice(0, 160)).run();
+    }
+  } catch (e) {
+  }
+  if (/^\/api\/v\d+\/(students_groups|student_groups|groups)(\/|$)/i.test(String(P || "")) && (request.method === "DELETE" || /\/(destroy|delete|remove)/i.test(P))) {
+    const em0 = String(request.headers.get("Email") || "").trim().toLowerCase();
+    let role0 = null;
+    try {
+      const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+      await pg.connect();
+      try {
+        if (em0) role0 = ((await pg.query("SELECT role FROM users WHERE LOWER(email) = $1 AND deleted_at IS NULL LIMIT 1", [em0])).rows[0] || {}).role || null;
+      } finally {
+        try {
+          await pg.end();
+        } catch (e) {
+        }
+      }
+    } catch (e) {
+    }
+    if (role0 !== "admin") {
+      try {
+        await auditLog(env, null, request, { email: em0 || "?" }, "\u{1F6E1} zablokowano usuni\u0119cie grupy w NS (" + src + ")", String(P).slice(0, 120), "");
+      } catch (e) {
+      }
+      return new Response(JSON.stringify({ error: "Usuwa\u0107 grupy mo\u017Ce tylko administrator." }), { status: 403, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+    }
+  }
+  const m = String(P || "").match(/^\/api\/v\d+\/(users|students|trainers)(?:\/([^/?#]+))?/i);
   if (!m) return null;
   let isDel = request.method === "DELETE";
   if (!isDel && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {
@@ -12895,7 +13154,7 @@ function fuView(r) {
     a = JSON.parse(r.answers || "{}");
   } catch (e) {
   }
-  return { id: r.id, email: r.email, key: r.sv_key, name: r.name, questions: q, answers: a, status: r.status, by: r.by_email, created_at: r.created_at, updated_at: r.updated_at, sent_at: r.sent_at, sent_via: r.sent_via, answered_at: r.answered_at };
+  return { id: r.id, email: r.email, key: r.sv_key, name: r.name, questions: q, answers: a, status: r.status, lang: r.lang || "pl", by: r.by_email, created_at: r.created_at, updated_at: r.updated_at, sent_at: r.sent_at, sent_via: r.sent_via, answered_at: r.answered_at };
 }
 __name(fuView, "fuView");
 async function handleFollowup(request, env, ctx, url) {
@@ -13033,13 +13292,13 @@ async function handleFuPublic(request, env, ctx, url) {
   const t = String(url.searchParams.get("t") || "").slice(0, 40), r = t ? await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(t).first() : null, T = FU_TXT[r && r.lang || "pl"] || FU_TXT.pl;
   if (!r || now - (r.sent_at || r.created_at || 0) > 30 * 86400) return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;padding:30px;text-align:center">' + T[4] + "</body>", { status: 404, headers: H });
   const v = fuView(r), first = String(v.name || "").split(/\s+/)[0] || "", pv = url.searchParams.get("preview") === "1", R = FU_REC[r && r.lang || "pl"] || FU_REC.pl;
-  return new Response(`<!doctype html><html lang="${r.lang || "pl"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nowa Mowa \u2014 ${escHtmlW(T[0])}</title>
+  return new Response(`<!doctype html><html lang="${r.lang || "pl"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${r && r.lang && r.lang !== "pl" ? "New Speech" : "Nowa Mowa"} \u2014 ${escHtmlW(T[0])}</title>
 <style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;color:#2B2520}.w{max-width:640px;margin:0 auto;padding:20px 16px 60px}h1{font-size:21px;margin:6px 0}p.l{color:#6B6157;font-size:15px}.q{background:#fff;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.06);padding:14px 16px;margin:12px 0}.q b{display:block;font-size:15.5px;margin-bottom:8px}textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;font-size:15px;padding:10px;border:1px solid #DCCFB8;border-radius:10px}button{width:100%;font-size:17px;padding:13px;border:0;border-radius:12px;background:#E8820C;color:#fff;font-weight:700;margin-top:10px}.m{text-align:center;margin-top:10px;font-size:14px;min-height:20px}.rec{margin-bottom:8px}.rec .rb{background:#C0392B;margin:0;font-size:16px;padding:11px}.rec .rb.on{background:#555}.rs{font-size:14px;margin-top:6px;color:#2E7D4F}</style></head><body><div class="w">
-${pv ? '<div style="background:#FFF1C9;border:1px solid #E8C66A;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:14px">\u{1F441} <b>Podgl\u0105d dla trenera</b> \u2014 tak kursant zobaczy pytania. Odpowiedzi wpisane tutaj si\u0119 nie zapisz\u0105.</div>' : ""}<div style="font-weight:800;color:#E8820C">Nowa Mowa</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " + escHtmlW(T[1].charAt(0).toLowerCase() + T[1].slice(1)) : escHtmlW(T[1])}</p>
+${pv ? '<div style="background:#FFF1C9;border:1px solid #E8C66A;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:14px">\u{1F441} <b>Podgl\u0105d dla trenera</b> \u2014 tak kursant zobaczy pytania. Odpowiedzi wpisane tutaj si\u0119 nie zapisz\u0105.</div>' : ""}<div style="font-weight:800;color:#E8820C">${r && r.lang && r.lang !== "pl" ? "New Speech" : "Nowa Mowa"}</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " + escHtmlW(T[1].charAt(0).toLowerCase() + T[1].slice(1)) : escHtmlW(T[1])}</p>
 ${v.questions.map((q, i) => {
     if (/^\s*🎯/.test(q)) {
       const head = q.replace(/^\s*🎯\s*/, "").split(/:\s*/)[0], QQ = q.replace(/^\s*🎯[^:]*:\s*/, "").split(/\s*\|\s*/).map((x) => x.trim()).filter(Boolean);
-      return `<div class="q"><b>${i + 1}. \u{1F3AF} ${escHtmlW(head || "Quiz")}</b><div class="quiz" data-i="${i}" data-q="${escHtmlW(JSON.stringify(QQ))}"><p style="font-size:14px;color:#6B6157;margin:0 0 8px">${escHtmlW(R[14])} (${QQ.length})</p><div class="qz" style="display:none;text-align:center;padding:10px 0"><div class="qn" style="font-size:13px;color:#6B6157"></div><div class="qt" style="font-size:22px;font-weight:800;margin:8px 0"></div><div class="qc" style="font-size:17px;font-weight:700;color:#C0392B;min-height:24px"></div><div style="height:6px;background:#EEE;border-radius:4px;margin:8px 0"><div class="qb" style="height:6px;width:0;background:#E8820C;border-radius:4px"></div></div><button type="button" class="qx" style="background:#555;margin-top:4px">${escHtmlW(R[12])}</button></div><label style="display:flex;gap:8px;align-items:center;font-size:15px;margin:0 0 8px"><input type="checkbox" class="qv" style="width:22px;height:22px"> ${escHtmlW(R[15])}</label><video playsinline style="width:100%;max-height:320px;border-radius:10px;background:#000;display:none;margin-bottom:8px"></video><button type="button" class="rb qs">${escHtmlW(R[8])}</button><div class="rs">${v.answers["rec_" + i] ? "\u2705 " + escHtmlW(R[3]) : ""}</div><audio controls style="width:100%;display:none;margin-top:6px"></audio></div><textarea data-i="${i}" style="display:none">${escHtmlW(v.answers[i] || "")}</textarea></div>`;
+      return `<div class="q"><b>${i + 1}. \u{1F3AF} ${escHtmlW(head || "Quiz")}</b><div class="quiz" data-i="${i}" data-q="${escHtmlW(JSON.stringify(QQ))}"><p style="font-size:14px;color:#6B6157;margin:0 0 8px">${escHtmlW(R[14])} (${QQ.length})</p><div class="qz" style="display:none;text-align:center;padding:10px 0"><div class="qn" style="font-size:13px;color:#6B6157"></div><div class="qt" style="font-size:22px;font-weight:800;margin:8px 0"></div><div class="qc" style="font-size:17px;font-weight:700;color:#C0392B;min-height:24px"></div><div style="height:6px;background:#EEE;border-radius:4px;margin:8px 0"><div class="qb" style="height:6px;width:0;background:#E8820C;border-radius:4px"></div></div><button type="button" class="qx" style="background:#555;margin-top:4px">${escHtmlW(R[12])}</button></div><label style="display:flex;gap:8px;align-items:center;font-size:15px;margin:0 0 8px"><input type="checkbox" class="qv" checked style="width:22px;height:22px"> ${escHtmlW(R[15])}</label><video playsinline style="width:100%;max-height:320px;border-radius:10px;background:#000;display:none;margin-bottom:8px"></video><button type="button" class="rb qs">${escHtmlW(R[8])}</button><div class="rs">${v.answers["rec_" + i] ? "\u2705 " + escHtmlW(R[3]) : ""}</div><audio controls style="width:100%;display:none;margin-top:6px"></audio></div><textarea data-i="${i}" style="display:none">${escHtmlW(v.answers[i] || "")}</textarea></div>`;
     }
     const rec = /^\s*🎙/.test(q);
     return `<div class="q"><b>${i + 1}. ${escHtmlW(q.replace(/^\s*🎙\s*/, "\u{1F399} "))}</b>${rec ? `<div class="rec" data-i="${i}"><button type="button" class="rb">\u23FA ${escHtmlW(R[0])}</button><div class="rs">${v.answers["rec_" + i] ? "\u2705 " + escHtmlW(R[3]) : ""}</div><audio controls style="width:100%;display:none;margin-top:6px"></audio></div>` : ""}<textarea data-i="${i}" ${rec ? 'style="min-height:50px" placeholder="' + escHtmlW(R[5]) + '"' : ""}>${escHtmlW(v.answers[i] || "")}</textarea></div>`;
@@ -25113,7 +25372,7 @@ async function handleTranscriptsCorpus(request, env, url) {
        WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL
          AND COALESCE(r.date, r.created_at::date) >= COALESCE($1::date, '2000-01-01'::date)
          AND COALESCE(r.date, r.created_at::date) <= COALESCE($2::date, '2100-01-01'::date)
-         AND ($4::text IS NULL OR r.user_id = $4::text)
+         AND ($4::text IS NULL OR r.user_id::text = $4::text)
          AND ($3::text IS NULL OR r.user_id IN (SELECT s.id FROM users s
                JOIN students_groups_users sgu ON sgu.students_group_id = s.students_group_id
                JOIN users t ON t.id = sgu.user_id WHERE LOWER(t.email) = LOWER($3::text)))
