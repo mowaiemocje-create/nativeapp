@@ -5,7 +5,7 @@ import android.content.Context;
 import java.util.ArrayList;
 import java.util.List;
 
-// 💬 Opis nagrania (notatka kursanta z ekranu opisu) → pole "description" nagrania w NS.
+// 💬 Opis nagrania (notatka kursanta z ekranu opisu) → baza panelu trenera (worker, POST /rec-desc).
 // Dotąd opis zostawał tylko w telefonie, więc trener nie widział go w panelu.
 // push(): po wysłaniu nagrania. syncAll(): raz na uruchomienie — dosyła opisy starszych, już wysłanych nagrań
 // (i opisy zmienione po wysłaniu).
@@ -25,10 +25,21 @@ public final class DescSync {
         RecMeta m = RecMeta.load(ac, fileName);
         if (!needs(m)) { if (next != null) next.run(); return; }
         final String d = descOf(m);
-        NsClient.setDescription(token, email, idOf(m), d, r -> {
-            if (r.ok) { RecMeta m2 = RecMeta.load(ac, fileName); m2.descSent = d; m2.save(ac, fileName); }
-            if (next != null) next.run();
-        });
+        try {
+            org.json.JSONObject b = new org.json.JSONObject();
+            b.put("ns_token", token); b.put("ns_email", email == null ? "" : email); b.put("ns_server", "new");
+            b.put("record_id", idOf(m)); b.put("description", d);
+            if (!m.sys.isEmpty()) b.put("sys", m.sys);
+            if (m.emotion > 0 && m.emotion < RecMeta.EMOTION_LABELS.length) b.put("emotion", RecMeta.EMOTION_LABELS[m.emotion]);
+            if (!m.special.isEmpty()) b.put("special", m.special);
+            if (!m.contactName.isEmpty()) b.put("contact", m.contactName);
+            // 💬 opis trafia do bazy panelu trenera (nie do NS)
+            NsClient.backend("POST", "/rec-desc", b.toString(), r -> {
+                boolean ok = false; try { ok = r.ok && r.body != null && new org.json.JSONObject(r.body).optBoolean("ok", false); } catch (Exception e) { }
+                if (ok) { RecMeta m2 = RecMeta.load(ac, fileName); m2.descSent = d; m2.save(ac, fileName); }
+                if (next != null) next.run();
+            });
+        } catch (Exception e) { if (next != null) next.run(); }
     }
 
     /** raz na uruchomienie aplikacji: dosyła brakujące opisy (po kolei, maks. 200 na raz) */

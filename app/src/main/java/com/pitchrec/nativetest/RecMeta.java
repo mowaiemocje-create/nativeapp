@@ -61,7 +61,7 @@ public class RecMeta {
                 m.contactId = o.optString("cId", "");
                 m.contactName = o.optString("cName", "");
                 m.callLogged = o.optBoolean("cLog", false);
-                m.descSent = o.optString("dSent", "");
+                m.descSent = o.optString("dSent2", "");
             } catch (Exception e) { /* uszkodzony wpis — traktujemy jak brak opisu */ }
         }
         // Zgodnosc: nagrania wyslane przed wprowadzeniem opisow (lista "ns_sent_files")
@@ -91,7 +91,7 @@ public class RecMeta {
             if (!contactId.isEmpty()) o.put("cId", contactId);
             if (!contactName.isEmpty()) o.put("cName", contactName);
             if (callLogged) o.put("cLog", true);
-            if (!descSent.isEmpty()) o.put("dSent", descSent);
+            if (!descSent.isEmpty()) o.put("dSent2", descSent);
             sp(c).edit().putString(fileName, o.toString()).apply();
         } catch (Exception e) { /* ignorowane */ }
     }
