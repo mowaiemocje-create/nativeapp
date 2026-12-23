@@ -9475,6 +9475,107 @@ var worker_default = {
       if (url.pathname.startsWith("/call-days/") && request.method === "POST") {
         return await handleCallDaysAction(request, env, url.pathname.slice("/call-days/".length));
       }
+      if (url.pathname.startsWith("/lab/") && url.pathname !== "/lab/" && url.pathname !== "/lab/index.html") {
+        let body = {};
+        if (request.method === "POST") {
+          try {
+            body = await request.json();
+          } catch (e) {
+          }
+        }
+        const src = request.method === "POST" ? body : Object.fromEntries(url.searchParams.entries());
+        const who = await contactAuth(env, src.ns_token, src.ns_email, src.ns_server);
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: who.device ? "To urz\u0105dzenie czeka na zatwierdzenie (panel trenera \u2192 Zaufane urz\u0105dzenia)" : "Tylko trener/admin", device: !!who.device }, 403);
+        const em = String(who.email || src.ns_email || "").toLowerCase(), now = Math.floor(Date.now() / 1e3);
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS lab_samples (id TEXT PRIMARY KEY, email TEXT NOT NULL, at INTEGER, system TEXT, conn TEXT, text TEXT, asr_text TEXT, stats TEXT)").run();
+        const okId = /* @__PURE__ */ __name((x) => /^[0-9a-f-]{36}$/i.test(String(x || "")), "okId");
+        if (url.pathname === "/lab/transcribe" && request.method === "POST") {
+          if (!env.AI) return json({ error: "Brak Workers AI" }, 500);
+          const b64 = String(body.audio_b64 || "");
+          if (!b64 || b64.length > 6e6) return json({ error: "Brak nagrania albo za d\u0142ugie (najwy\u017Cej ok. 30 s na kawa\u0142ek)" }, 400);
+          const inp = { audio: b64, language: /^(pl|cs|sk|en)$/.test(String(body.lang || "")) ? body.lang : "pl" };
+          const pr = String(body.prompt || "").trim().slice(0, 800);
+          if (pr) inp.initial_prompt = pr;
+          let res;
+          try {
+            res = await env.AI.run(WHISPER_MODEL, inp);
+          } catch (e1) {
+            try {
+              res = await env.AI.run(WHISPER_MODEL, inp);
+            } catch (e2) {
+              return json({ error: "Rozpoznawanie mowy: " + String(e2 && e2.message || e2).slice(0, 200) }, 500);
+            }
+          }
+          const words = [], texts = [];
+          for (const seg of res && res.segments || []) {
+            texts.push(String(seg.text || "").trim());
+            for (const w of seg.words || []) words.push([String(w.word || "").trim(), Math.round((w.start || 0) * 100) / 100, Math.round((w.end || 0) * 100) / 100]);
+          }
+          const text = (texts.join(" ") || String(res && res.text || "")).replace(/\s+/g, " ").trim();
+          try {
+            const dur = Number(((res || {}).transcription_info || {}).duration) || 0;
+            if (dur) await env.DB.prepare("INSERT INTO transcript_usage (day, minutes) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET minutes = minutes + excluded.minutes").bind((/* @__PURE__ */ new Date()).toISOString().slice(0, 10), dur / 60).run();
+          } catch (e) {
+          }
+          return json({ ok: true, text, words });
+        }
+        if (url.pathname === "/lab/save" && request.method === "POST") {
+          let id = String(body.id || ""), isNew = !okId(id);
+          if (isNew) id = crypto.randomUUID();
+          else {
+            const own = await env.DB.prepare("SELECT email FROM lab_samples WHERE id = ?").bind(id).first();
+            if (!own || own.email !== em) return json({ error: "Nie ma takiej pr\xF3bki" }, 404);
+          }
+          if (isNew) {
+            const b64 = String(body.audio_b64 || "");
+            if (!b64 || b64.length > 24e6) return json({ error: "Brak nagrania albo za du\u017Ce" }, 400);
+            const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            await env.RECORDINGS.put("lab/" + em + "/" + id + ".wav", bin, { httpMetadata: { contentType: "audio/wav" } });
+          }
+          const data = JSON.stringify(body.data || {});
+          if (data.length > 6e6) return json({ error: "Za du\u017Co danych" }, 400);
+          await env.RECORDINGS.put("lab/" + em + "/" + id + ".json", data, { httpMetadata: { contentType: "application/json" } });
+          const st = JSON.stringify(body.stats || {}).slice(0, 4e3);
+          await env.DB.prepare("INSERT INTO lab_samples (id, email, at, system, conn, text, asr_text, stats) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET system = excluded.system, conn = excluded.conn, text = excluded.text, asr_text = excluded.asr_text, stats = excluded.stats").bind(id, em, now, String(body.system || "").slice(0, 20), String(body.conn || "").slice(0, 10), String(body.text || "").slice(0, 4e3), String(body.asr_text || "").slice(0, 4e3), st).run();
+          return json({ ok: true, id });
+        }
+        if (url.pathname === "/lab/list" && request.method === "GET") {
+          const rs = (await env.DB.prepare("SELECT id, at, system, conn, text, asr_text, stats FROM lab_samples WHERE email = ? ORDER BY at DESC LIMIT 300").bind(em).all()).results || [];
+          return json({ ok: true, items: rs.map((r) => ({ ...r, stats: (() => {
+            try {
+              return JSON.parse(r.stats || "{}");
+            } catch (e) {
+              return {};
+            }
+          })() })) });
+        }
+        if (url.pathname === "/lab/get" && request.method === "GET") {
+          const id = String(src.id || "");
+          if (!okId(id)) return json({ error: "Z\u0142e id" }, 400);
+          const o = await env.RECORDINGS.get("lab/" + em + "/" + id + ".json");
+          if (!o) return json({ error: "Nie ma takiej pr\xF3bki" }, 404);
+          return new Response(o.body, { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+        }
+        if (url.pathname === "/lab/audio" && request.method === "GET") {
+          const id = String(src.id || "");
+          if (!okId(id)) return json({ error: "Z\u0142e id" }, 400);
+          const o = await env.RECORDINGS.get("lab/" + em + "/" + id + ".wav");
+          if (!o) return json({ error: "Nie ma nagrania" }, 404);
+          return new Response(o.body, { headers: { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=3600", "Access-Control-Allow-Origin": "*" } });
+        }
+        if (url.pathname === "/lab/delete" && request.method === "POST") {
+          const id = String(body.id || "");
+          if (!okId(id)) return json({ error: "Z\u0142e id" }, 400);
+          const own = await env.DB.prepare("SELECT email FROM lab_samples WHERE id = ?").bind(id).first();
+          if (!own || own.email !== em) return json({ error: "Nie ma takiej pr\xF3bki" }, 404);
+          await env.RECORDINGS.delete("lab/" + em + "/" + id + ".wav");
+          await env.RECORDINGS.delete("lab/" + em + "/" + id + ".json");
+          await env.DB.prepare("DELETE FROM lab_samples WHERE id = ?").bind(id).run();
+          return json({ ok: true });
+        }
+        return json({ error: "Nieznany adres laboratorium" }, 404);
+      }
       if (url.pathname === "/rec-desc" && request.method === "POST") {
         let body = {};
         try {
