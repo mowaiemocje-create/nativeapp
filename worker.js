@@ -5693,6 +5693,16 @@ var worker_default = {
           return new Response("B\u0142\u0105d: " + (e && e.message), { status: 500 });
         }
       }
+      const ms = url.pathname.match(/^\/sam(?:\/(pl|sk|cs|cz|en))?\/?$/i);
+      if (ms) {
+        if (ms[1]) url.searchParams.set("lang", ms[1].toLowerCase() === "cz" ? "cs" : ms[1].toLowerCase());
+        url.searchParams.set("self", "1");
+        try {
+          return await svfPage(env, url, ctx);
+        } catch (e) {
+          return new Response("B\u0142\u0105d: " + (e && e.message), { status: 500 });
+        }
+      }
       if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
       if (!/^\/(ankieta(\/submit|\/tr)?|tydzien|r|raty|oferta|wybierz|potwierdz(\/plik)?)$/.test(url.pathname)) return new Response("Nie znaleziono", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
@@ -13449,9 +13459,17 @@ async function handleFuPublic(request, env, ctx, url) {
     await env.DB.prepare("UPDATE sv_followup SET answers = ?, answered_at = ?, status = 'answered' WHERE id = ?").bind(JSON.stringify(A), now, r2.id).run();
     return json({ ok: true });
   }
-  const t = String(url.searchParams.get("t") || "").slice(0, 40), r = t ? await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(t).first() : null, T = FU_TXT[r && r.lang || "pl"] || FU_TXT.pl;
+  let t = String(url.searchParams.get("t") || "").slice(0, 40), r = t ? await env.DB.prepare("SELECT * FROM sv_followup WHERE id = ?").bind(t).first() : null, T = FU_TXT[r && r.lang || "pl"] || FU_TXT.pl;
   if (!r || now - (r.sent_at || r.created_at || 0) > 30 * 86400) return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;padding:30px;text-align:center">' + T[4] + "</body>", { status: 404, headers: H });
   const v = fuView(r), first = String(v.name || "").split(/\s+/)[0] || "", pv = url.searchParams.get("preview") === "1", R = FU_REC[r && r.lang || "pl"] || FU_REC.pl;
+  if (r.sent_via === "sam") {
+    const S2 = { pl: ["Krok 2: quiz wideo i nagrania", "Nagraj po kolei zadania poni\u017Cej. Ka\u017Cde nagranie wysy\u0142a si\u0119 samo. Na ko\u0144cu kliknij przycisk na dole, \u017Ceby zapisa\u0107 odpowiedzi."], sk: ["Krok 2: video kv\xEDz a nahr\xE1vky", "Nahraj postupne \xFAlohy ni\u017E\u0161ie. Ka\u017Ed\xE1 nahr\xE1vka sa odo\u0161le sama. Na konci klikni na tla\u010Didlo dole, aby si ulo\u017Eil odpovede."], cs: ["Krok 2: video kv\xEDz a nahr\xE1vky", "Nahraj postupn\u011B \xFAkoly n\xED\u017Ee. Ka\u017Ed\xE1 nahr\xE1vka se ode\u0161le sama. Na konci klikni na tla\u010D\xEDtko dole a ulo\u017E odpov\u011Bdi."], en: ["Step 2: video quiz and recordings", "Record the tasks below one by one. Each recording is sent automatically. At the end click the button at the bottom to save your answers."] }[r.lang] || null;
+    if (S2) {
+      T = T.slice();
+      T[0] = S2[0];
+      T[1] = S2[1];
+    }
+  }
   return new Response(`<!doctype html><html lang="${r.lang || "pl"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${r && r.lang && r.lang !== "pl" ? "New Speech" : "Nowa Mowa"} \u2014 ${escHtmlW(T[0])}</title>
 <style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF7F0;margin:0;color:#2B2520}.w{max-width:640px;margin:0 auto;padding:20px 16px 60px}h1{font-size:21px;margin:6px 0}p.l{color:#6B6157;font-size:15px}.q{background:#fff;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.06);padding:14px 16px;margin:12px 0}.q b{display:block;font-size:15.5px;margin-bottom:8px}textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;font-size:15px;padding:10px;border:1px solid #DCCFB8;border-radius:10px}button{width:100%;font-size:17px;padding:13px;border:0;border-radius:12px;background:#E8820C;color:#fff;font-weight:700;margin-top:10px}.m{text-align:center;margin-top:10px;font-size:14px;min-height:20px}.rec{margin-bottom:8px}.rec .rb{background:#C0392B;margin:0;font-size:16px;padding:11px}.rec .rb.on{background:#555}.rs{font-size:14px;margin-top:6px;color:#2E7D4F}</style></head><body><div class="w">
 ${pv ? '<div style="background:#FFF1C9;border:1px solid #E8C66A;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:14px">\u{1F441} <b>Podgl\u0105d dla trenera</b> \u2014 tak kursant zobaczy pytania. Odpowiedzi wpisane tutaj si\u0119 nie zapisz\u0105.</div>' : ""}<div style="font-weight:800;color:#E8820C">${r && r.lang && r.lang !== "pl" ? "New Speech" : "Nowa Mowa"}</div><h1>${escHtmlW(T[0])}</h1><p class="l">${first ? escHtmlW(first) + ", " + escHtmlW(T[1].charAt(0).toLowerCase() + T[1].slice(1)) : escHtmlW(T[1])}</p>
@@ -23168,7 +23186,8 @@ async function svfPage(env, url, ctx) {
     LKA[l] = { kid: svfLinksFor(cfgL, true, l), adult: svfLinksFor(cfgL, false, l) };
   });
   const sw = Object.keys(SVF_LANGS).map((l) => '<button type="button" class="flag' + (l === lang ? " on" : "") + '" data-lang="' + l + '" title="' + { pl: "Polski", sk: "Sloven\u010Dina", cs: "\u010Ce\u0161tina", en: "English" }[l] + '">' + SVF_FLAG[l] + "<span>" + { pl: "PL", sk: "SK", cs: "CZ", en: "EN" }[l] + "</span></button>").join("");
-  const data = JSON.stringify({ test, lang, tr: TR, trs: TRS, linksAll: LKA, defC: { sk: "S\u0142owacja", cs: "Czechy" }, defCountry: { sk: "S\u0142owacja", cs: "Czechy" }[lang] || null, ctop: SVF_COUNTRY_TOP, countries: SVF_COUNTRIES, months: SVF_MONTHS, links: LKA[lang], steps: SVF_STEPS, grids: D.grids, rest: D.rest, map: test && url.searchParams.get("map") === "1" ? D.map : null, mapP: test && url.searchParams.get("map") === "1" ? D.mapP : null, header: test ? D.header : null, email: String(url.searchParams.get("e") || "").slice(0, 120) }).replace(/</g, "\\u003c");
+  const selfC = url.searchParams.get("self") === "1";
+  const data = JSON.stringify({ self: selfC, samT: SVF_SAM, test, lang, tr: TR, trs: TRS, linksAll: LKA, defC: { sk: "S\u0142owacja", cs: "Czechy" }, defCountry: { sk: "S\u0142owacja", cs: "Czechy" }[lang] || null, ctop: SVF_COUNTRY_TOP, countries: SVF_COUNTRIES, months: SVF_MONTHS, links: LKA[lang], steps: SVF_STEPS, grids: D.grids, rest: D.rest, map: test && url.searchParams.get("map") === "1" ? D.map : null, mapP: test && url.searchParams.get("map") === "1" ? D.mapP : null, header: test ? D.header : null, email: String(url.searchParams.get("e") || "").slice(0, 120) }).replace(/</g, "\\u003c");
   return shell('<div class="hd"><div style="display:flex;justify-content:flex-end"><div class="flags">' + sw + '</div></div><h1 id="h1">' + ofEsc(X("Kwestionariusz pomocny przy rozpoznaniu j\u0105kania i blok\xF3w mowy ESBS")) + '</h1><div class="hs" id="hs">' + ofEsc(X("ok. 10 minut \xB7 wi\u0119kszo\u015B\u0107 odpowiedzi to klikni\u0119cia \xB7 zapisuje si\u0119 na bie\u017C\u0105co")) + "</div></div>" + (test && url.searchParams.get("map") === "1" ? '<div class="card testn">\u{1F9EA} <b>Wersja testowa</b> \u2014 pod pytaniami wida\u0107, do kt\xF3rej kolumny arkusza trafia odpowied\u017A.</div>' : "") + '<div class="prog"><div class="pl"><span id="stl"></span><span id="stn"></span></div><div class="bar"><div id="pb"></div></div></div><form id="f" novalidate autocomplete="on"><div id="st"></div><input type="text" name="website" id="hp" tabindex="-1" autocomplete="off" style="position:absolute;left:-5000px"><div class="nav"><button type="button" class="b2" id="bk">' + ofEsc(X("\u2190 Wstecz")) + '</button><button type="submit" id="nx">' + ofEsc(X("Dalej \u2192")) + `</button></div><div id="msg"></div></form><script>var D=${data};${SVF_JS}<\/script>`);
 }
 __name(svfPage, "svfPage");
@@ -23256,10 +23275,15 @@ F.onsubmit=async function(ev){ev.preventDefault();if(!check())return;var L=steps
   var pct=0,tick=setInterval(function(){pct+=(92-pct)*0.12;document.getElementById('spb').style.width=pct+'%';document.getElementById('spn').textContent=Math.round(pct)+'%';},150);
   var done=function(okk){clearInterval(tick);if(okk){document.getElementById('spb').style.width='100%';document.getElementById('spn').textContent='100%';}else sp.style.display='none';};
   var A={};for(var k in S){if(k.indexOf('_o_')===0)continue;A[k]=S[k];}
-  try{var r=await fetch('/ankieta/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({test:D.test,lang:D.lang,answers:A,website:document.getElementById('hp').value,ms:Date.now()-t0})});var d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||r.status);done(true);await new Promise(function(res){setTimeout(res,350);});var spx=document.getElementById('sp');if(spx)spx.style.display='none';
+  try{var r=await fetch('/ankieta/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({self:D.self,test:D.test,lang:D.lang,answers:A,website:document.getElementById('hp').value,ms:Date.now()-t0})});var d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||r.status);done(true);await new Promise(function(res){setTimeout(res,350);});var spx=document.getElementById('sp');if(spx)spx.style.display='none';
     try{localStorage.removeItem(KEY)}catch(x){}document.querySelector('.prog').style.display='none';document.querySelector('.nav').style.display='none';
     var LK=(isKid()?D.links.kid:D.links.adult)||[];document.getElementById('st').innerHTML='<div class="card done"><div class="big">🙏</div><h2>'+esc(tr('Dziękujemy!'))+'</h2><p>'+esc(tr('Ankieta została zapisana. Trener przeczyta odpowiedzi i odezwie się, żeby porozmawiać.'))+'</p>'+(LK.length?'<p style="margin-top:18px"><b>'+esc(tr('Zanim porozmawiamy — warto obejrzeć:'))+'</b></p>'+LK.map(linkCard).join('')+'<p class="note">'+esc(tr('Wysłaliśmy też te linki na Twój e-mail.'))+'</p>':'')+(D.test&&D.map?'<p class="note">🧪 Test: wiersz '+(d.sheet_ok?'dopisany do zakładki „'+esc(d.tab)+'”':'NIE został dopisany ('+esc(d.sheet_error||'')+')')+'.</p>':'')+'</div>';window.scrollTo(0,0);
+    if(d.next){var ST=D.samT[D.lang]||D.samT.pl;document.getElementById('st').innerHTML='<div class="card done"><div class="big">✅</div><h2>'+esc(ST[3])+'</h2><p>'+esc(ST[4])+'</p><p style="margin-top:16px"><a href="'+d.next+'" style="display:inline-block;background:#E8820C;color:#fff;font-weight:800;padding:13px 22px;border-radius:12px;text-decoration:none;font-size:17px">'+esc(ST[5])+'</a></p><p class="note">'+esc(ST[6])+'</p></div>';setTimeout(function(){location.href=d.next},5000);}
   }catch(e){done(false);b.disabled=false;b.textContent=tr('Wyślij ankietę ✓');document.getElementById('msg').textContent=tr('Nie udało się wysłać:')+' '+e.message+'. '+tr('Odpowiedzi są zapamiętane — spróbuj za chwilę.');}};
+/* 🧭 konsultacja bez rozmowy — informacja na górze: 2 kroki */
+function samIntro(){if(!D.self)return;var T=D.samT[D.lang]||D.samT.pl,c=document.getElementById('samC');if(!c){c=document.createElement('div');c.id='samC';c.className='card';c.style.cssText='background:#FFF8EE;border-color:#F3D3AE';var h=document.querySelector('.hd');if(!h)return;h.after(c);}
+  c.innerHTML='<b style="font-size:16px">'+esc(T[0])+'</b><p style="margin:6px 0 0">'+esc(T[1])+'</p><p style="margin:6px 0 0;font-size:14px;color:#6B6157">'+esc(T[2])+'</p>';}
+setTimeout(samIntro,0);
 function geo(){var m=document.getElementById('geoMsg');if(!navigator.geolocation){m.textContent=tr('Nie udało się pobrać lokalizacji.');return;}m.textContent=tr('⏳ Szukam lokalizacji…');
   navigator.geolocation.getCurrentPosition(function(pos){fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=pl&lat='+pos.coords.latitude+'&lon='+pos.coords.longitude).then(function(r){return r.json();}).then(function(d){var a=d.address||{},cc=String(a.country_code||'').toLowerCase();
     S.country=D.countries[cc]||a.country||S.country;S.city=a.city||a.town||a.village||a.municipality||a.hamlet||S.city||'';if(cc==='pl'&&a.postcode)S.zip=a.postcode;save();var y=window.scrollY;render();window.scrollTo(0,y);}).catch(function(){m.textContent=tr('Nie udało się pobrać lokalizacji.');});},function(){m.textContent=tr('Nie udało się pobrać lokalizacji.');},{timeout:12000,maximumAge:600000});}
@@ -23268,7 +23292,7 @@ function linkCard(l){if(l.book)return '<a class="lk book" href="'+esc(l.u)+'" ta
   return '<p><a href="'+esc(l.u)+'" target="_blank" rel="noopener" class="btnl">'+esc(tr(l.t))+'</a></p>';}
 function setLang(l){
   function apply(m){D.lang=l;D.tr=m||{};D.links=D.linksAll[l];if(D.defC[l]&&(!S.country||S.country==='Polska'||Object.values(D.defC).indexOf(S.country)>=0))S.country=D.defC[l];if(l==='pl'&&Object.values(D.defC).indexOf(S.country)>=0)S.country='Polska';
-    document.querySelectorAll('.flag').forEach(function(b){b.classList.toggle('on',b.dataset.lang===l);});document.getElementById('h1').textContent=tr('Kwestionariusz pomocny przy rozpoznaniu jąkania i bloków mowy ESBS');document.title=tr('Kwestionariusz pomocny przy rozpoznaniu jąkania i bloków mowy ESBS');document.getElementById('hs').textContent=tr('ok. 10 minut · większość odpowiedzi to kliknięcia · zapisuje się na bieżąco');document.getElementById('bk').textContent=tr('← Wstecz');document.documentElement.lang=l;
+    document.querySelectorAll('.flag').forEach(function(b){b.classList.toggle('on',b.dataset.lang===l);});document.getElementById('h1').textContent=tr('Kwestionariusz pomocny przy rozpoznaniu jąkania i bloków mowy ESBS');try{samIntro()}catch(x){}document.title=tr('Kwestionariusz pomocny przy rozpoznaniu jąkania i bloków mowy ESBS');document.getElementById('hs').textContent=tr('ok. 10 minut · większość odpowiedzi to kliknięcia · zapisuje się na bieżąco');document.getElementById('bk').textContent=tr('← Wstecz');document.documentElement.lang=l;
     try{var u=new URL(location.href);u.searchParams.set('lang',l);history.replaceState(null,'',u.pathname+u.search);}catch(e){}save();render();}
   if(l==='pl'||D.trs[l]){apply(D.trs[l]);return;}
   document.querySelectorAll('.flag').forEach(function(b){if(b.dataset.lang===l)b.style.opacity='.5';});
@@ -23635,6 +23659,54 @@ async function svfRetryTick(env) {
   if (rows.length) await svfRetry(env, rows.map((r) => r.id));
 }
 __name(svfRetryTick, "svfRetryTick");
+var SVF_SAM = {
+  pl: ["\u{1F9ED} Konsultacja bez rozmowy \u2014 2 kroki", "1) Wype\u0142nij ankiet\u0119 poni\u017Cej. 2) Od razu potem nagrasz kr\xF3tki quiz wideo i kilka pr\xF3bek g\u0142osu \u2014 wszystko w przegl\u0105darce, telefonem albo komputerem.", "Trener przejrzy ankiet\u0119 i nagrania, a potem odezwie si\u0119 z informacj\u0105 zwrotn\u0105. Przygotuj ok. 25 minut i ciche miejsce.", "Ankieta zapisana \u2014 teraz krok 2", "Za chwil\u0119 przejdziesz do quizu wideo i nagra\u0144. Pozw\xF3l przegl\u0105darce na dost\u0119p do mikrofonu i kamery.", "\u25B6 Przejd\u017A do nagra\u0144", "Je\u015Bli nic si\u0119 nie dzieje, kliknij przycisk powy\u017Cej."],
+  sk: ["\u{1F9ED} Konzult\xE1cia bez rozhovoru \u2014 2 kroky", "1) Vypl\u0148 dotazn\xEDk ni\u017E\u0161ie. 2) Hne\u010F potom nahr\xE1\u0161 kr\xE1tky video kv\xEDz a nieko\u013Eko uk\xE1\u017Eok hlasu \u2014 v\u0161etko v prehliada\u010Di, telef\xF3nom alebo po\u010D\xEDta\u010Dom.", "Tr\xE9ner si pozrie dotazn\xEDk a nahr\xE1vky a potom sa ozve so sp\xE4tnou v\xE4zbou. Priprav si asi 25 min\xFAt a tich\xE9 miesto.", "Dotazn\xEDk ulo\u017Een\xFD \u2014 teraz krok 2", "O chv\xED\u013Eu prejde\u0161 k video kv\xEDzu a nahr\xE1vkam. Povo\u013E prehliada\u010Du pr\xEDstup k mikrof\xF3nu a kamere.", "\u25B6 Prejs\u0165 k nahr\xE1vkam", "Ak sa ni\u010D nedeje, klikni na tla\u010Didlo vy\u0161\u0161ie."],
+  cs: ["\u{1F9ED} Konzultace bez rozhovoru \u2014 2 kroky", "1) Vypl\u0148 dotazn\xEDk n\xED\u017Ee. 2) Hned potom nahraje\u0161 kr\xE1tk\xFD video kv\xEDz a n\u011Bkolik uk\xE1zek hlasu \u2014 v\u0161e v prohl\xED\u017Ee\u010Di, telefonem nebo po\u010D\xEDta\u010Dem.", "Tren\xE9r si projde dotazn\xEDk a nahr\xE1vky a pak se ozve se zp\u011Btnou vazbou. P\u0159iprav si asi 25 minut a tich\xE9 m\xEDsto.", "Dotazn\xEDk ulo\u017Een \u2014 te\u010F krok 2", "Za chv\xEDli p\u0159ejde\u0161 k video kv\xEDzu a nahr\xE1vk\xE1m. Povol prohl\xED\u017Ee\u010Di p\u0159\xEDstup k mikrofonu a kame\u0159e.", "\u25B6 P\u0159ej\xEDt k nahr\xE1vk\xE1m", "Pokud se nic ned\u011Bje, klikni na tla\u010D\xEDtko v\xFD\u0161e."],
+  en: ["\u{1F9ED} Consultation without a call \u2014 2 steps", "1) Fill in the questionnaire below. 2) Right after that you will record a short video quiz and a few voice samples \u2014 all in the browser, on a phone or a computer.", "The trainer will review your answers and recordings and then get back to you with feedback. Plan about 25 minutes in a quiet place.", "Questionnaire saved \u2014 now step 2", "In a moment you will go to the video quiz and recordings. Allow the browser to use your microphone and camera.", "\u25B6 Go to the recordings", "If nothing happens, click the button above."]
+};
+var SVF_SAM_Q = {
+  pl: [
+    "\u{1F3AF} Quiz wideo \u2014 test na czas: Przedstaw si\u0119: imi\u0119 i nazwisko | Gdzie mieszkasz? | Ile masz lat? | Jak maj\u0105 na imi\u0119 twoi rodzice? | Czym si\u0119 interesujesz? | W jakich krajach by\u0142e\u015B za granic\u0105? | Twoje ulubione danie? | Tw\xF3j ulubiony nap\xF3j? | Co jest dla ciebie najgorsze w twojej mowie? | Co to jest blok mowy?",
+    "\u{1F399} Nagraj, jak czytasz na g\u0142os dowolny fragment ksi\u0105\u017Cki lub artyku\u0142u (ok. 1 minuty).",
+    "\u{1F399} Nagraj, jak recytujesz wiersz albo tekst, kt\xF3ry znasz na pami\u0119\u0107.",
+    "\u{1F399} Nagraj kilka zda\u0144 o sobie, m\xF3wi\u0105c \u201Estylem robota\u201D \u2014 r\xF3wno, sylaba po sylabie, bez melodii.",
+    "\u{1F399} Za\u0142\xF3\u017C s\u0142uchawki z g\u0142o\u015Bn\u0105 muzyk\u0105 albo szumem, \u017Ceby nie s\u0142ysze\u0107 swojego g\u0142osu, i opowiedz przez minut\u0119, jak min\u0105\u0142 ci dzie\u0144.",
+    "\u{1F399} Nagraj, jak \u015Bpiewasz fragment ulubionej piosenki (ok. 30 s).",
+    "\u{1F399} Opowiedz przez minut\u0119, w jakiej sytuacji blok mowy przeszkadza ci najbardziej i co wtedy robisz.",
+    "Czy jest co\u015B, o co chcesz zapyta\u0107 trenera albo co chcesz doda\u0107?"
+  ],
+  sk: [
+    "\u{1F3AF} Video kv\xEDz \u2014 test na \u010Das: Predstav sa: meno a priezvisko | Kde b\xFDva\u0161? | Ko\u013Eko m\xE1\u0161 rokov? | Ako sa volaj\xFA tvoji rodi\u010Dia? | \u010Co \u0165a zauj\xEDma? | V ktor\xFDch krajin\xE1ch si bol v zahrani\u010D\xED? | Tvoje ob\u013E\xFAben\xE9 jedlo? | Tvoj ob\u013E\xFAben\xFD n\xE1poj? | \u010Co je pre teba najhor\u0161ie na tvojej re\u010Di? | \u010Co je to blok re\u010Di?",
+    "\u{1F399} Nahraj, ako nahlas \u010D\xEDta\u0161 \u013Eubovo\u013En\xFA \u010Das\u0165 knihy alebo \u010Dl\xE1nku (asi 1 min\xFAtu).",
+    "\u{1F399} Nahraj, ako recituje\u0161 b\xE1se\u0148 alebo text, ktor\xFD vie\u0161 naspam\xE4\u0165.",
+    "\u{1F399} Nahraj nieko\u013Eko viet o sebe \u201E\u0161t\xFDlom robota\u201C \u2014 rovnomerne, slabiku po slabike, bez mel\xF3die.",
+    "\u{1F399} Nasa\u010F si sl\xFAchadl\xE1 s hlasnou hudbou alebo \u0161umom, aby si nepo\u010Dul svoj hlas, a min\xFAtu rozpr\xE1vaj, ak\xFD bol tvoj de\u0148.",
+    "\u{1F399} Nahraj, ako spieva\u0161 \u010Das\u0165 ob\u013E\xFAbenej piesne (asi 30 s).",
+    "\u{1F399} Min\xFAtu rozpr\xE1vaj, v akej situ\xE1cii ti blok re\u010Di prek\xE1\u017Ea najviac a \u010Do vtedy rob\xED\u0161.",
+    "Je nie\u010Do, na \u010Do sa chce\u0161 op\xFDta\u0165 tr\xE9nera alebo \u010Do chce\u0161 doplni\u0165?"
+  ],
+  cs: [
+    "\u{1F3AF} Video kv\xEDz \u2014 test na \u010Das: P\u0159edstav se: jm\xE9no a p\u0159\xEDjmen\xED | Kde bydl\xED\u0161? | Kolik ti je let? | Jak se jmenuj\xED tvoji rodi\u010De? | Co t\u011B zaj\xEDm\xE1? | Ve kter\xFDch zem\xEDch jsi byl v zahrani\u010D\xED? | Tvoje obl\xEDben\xE9 j\xEDdlo? | Tv\u016Fj obl\xEDben\xFD n\xE1poj? | Co je pro tebe na tv\xE9 \u0159e\u010Di nejhor\u0161\xED? | Co je to blok \u0159e\u010Di?",
+    "\u{1F399} Nahraj, jak nahlas \u010Dte\u0161 libovolnou \u010D\xE1st knihy nebo \u010Dl\xE1nku (asi 1 minutu).",
+    "\u{1F399} Nahraj, jak recituje\u0161 b\xE1se\u0148 nebo text, kter\xFD um\xED\u0161 nazpam\u011B\u0165.",
+    "\u{1F399} Nahraj n\u011Bkolik v\u011Bt o sob\u011B \u201Estylem robota\u201C \u2014 rovnom\u011Brn\u011B, slabiku po slabice, bez melodie.",
+    "\u{1F399} Nasa\u010F si sluch\xE1tka s hlasitou hudbou nebo \u0161umem, abys nesly\u0161el sv\u016Fj hlas, a minutu vypr\xE1v\u011Bj, jak\xFD byl tv\u016Fj den.",
+    "\u{1F399} Nahraj, jak zp\xEDv\xE1\u0161 \u010D\xE1st obl\xEDben\xE9 p\xEDsn\u011B (asi 30 s).",
+    "\u{1F399} Minutu vypr\xE1v\u011Bj, v jak\xE9 situaci ti blok \u0159e\u010Di vad\xED nejv\xEDc a co tehdy d\u011Bl\xE1\u0161.",
+    "Je n\u011Bco, na co se chce\u0161 zeptat tren\xE9ra nebo co chce\u0161 doplnit?"
+  ],
+  en: [
+    "\u{1F3AF} Video quiz \u2014 timed test: Introduce yourself: first and last name | Where do you live? | How old are you? | What are your parents' names? | What are you interested in? | Which countries have you been to abroad? | Your favourite dish? | Your favourite drink? | What is the hardest thing about your speech? | What is a speech block?",
+    "\u{1F399} Record yourself reading aloud any part of a book or article (about 1 minute).",
+    "\u{1F399} Record yourself reciting a poem or a text you know by heart.",
+    "\u{1F399} Record a few sentences about yourself in \u201Crobot style\u201D \u2014 evenly, syllable by syllable, without melody.",
+    "\u{1F399} Put on headphones with loud music or noise so you can't hear your own voice, and talk for a minute about your day.",
+    "\u{1F399} Record yourself singing part of your favourite song (about 30 s).",
+    "\u{1F399} Talk for a minute about the situation in which a speech block bothers you most and what you do then.",
+    "Is there anything you want to ask the trainer or add?"
+  ]
+};
 async function svfSubmit(request, env, ctx) {
   let b = {};
   try {
@@ -23833,7 +23905,17 @@ async function svfSubmit(request, env, ctx) {
     await sheetJob();
     await mailJob();
   }
-  return json({ ok: true, id, sheet_ok: ok, sheet_error: err || null, tab });
+  let next = null;
+  if (b.self) {
+    try {
+      await fuTable(env);
+      const lg = SVF_SAM_Q[b.lang] ? b.lang : "pl", fid = nsgNewKey().slice(0, 24), nm = parent ? row[21] || row[20] || "" : row[3] || "";
+      await env.DB.prepare("INSERT INTO sv_followup (id, email, sv_key, name, lang, questions, answers, status, by_email, created_at, updated_at, sent_at, sent_via) VALUES (?, ?, '', ?, ?, ?, '{}', 'sent', 'sam', ?, ?, ?, 'sam')").bind(fid, email, String(nm).slice(0, 120), lg, JSON.stringify(SVF_SAM_Q[lg]), now, now, now).run();
+      next = ((await svfCfg(env)).public_base || "https://ask.nowamowa.com") + "/more?t=" + fid;
+    } catch (e) {
+    }
+  }
+  return json({ ok: true, id, sheet_ok: ok, sheet_error: err || null, tab, next });
 }
 __name(svfSubmit, "svfSubmit");
 __name2(svfSubmit, "svfSubmit");
