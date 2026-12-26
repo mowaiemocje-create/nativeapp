@@ -1018,7 +1018,7 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
     }
 
     // 📔 Dziennik kursu: w dniach kursu stacjonarnego (albo gdy trener dal plan na dzis) otwiera sie sam —
-    // po kursie zostaje zwykly dziennik; przycisk u gory zawsze pozwala wejsc do dziennika kursu.
+    // po kursie zostaje zwykly dziennik; przycisk dziennika kursu tylko w dniu kursu albo gdy trener dal plan na dzis.
     private void courseDiaryEntry(android.widget.LinearLayout c, String title) {
         String q = "/cd/me?ns_token=" + NsClient.enc(nsToken()) + "&ns_email=" + NsClient.enc(nsEmail()) + "&ns_server=new";
         NsClient.backend("GET", q, null, r -> {
@@ -1047,7 +1047,8 @@ public class MainActivity extends AppCompatActivity implements RecordingResultHo
                 if (System.currentTimeMillis() - cdBackAt > 4000) openCourseDiary();
                 return;
             }
-            c.addView(b);
+            /* po kursie stacjonarnym przycisk dziennika kursu znika — wraca tylko, gdy trener dał plan ćwiczeń na dziś */
+            if (plan) c.addView(b);
             android.widget.LinearLayout inner = new android.widget.LinearLayout(this);
             inner.setOrientation(android.widget.LinearLayout.VERTICAL);
             c.addView(inner, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
