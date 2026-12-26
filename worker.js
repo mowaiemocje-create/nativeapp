@@ -27228,7 +27228,8 @@ async function handleCd(request, env, url) {
       } catch (e) {
       }
       const qs = await cdQs(env), act = course.on ? null : await cdActivity(env, sid2, day);
-      return json({ ok: true, day, today, name, birth: D._birth || null, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: { p: D.p, c: D.c }, qs, stages: CD_STAGES, mode: course.on ? course.day === 1 && course.prev ? "return" : course.day === course.of && course.of > 1 ? "end" : "course" : "break", act });
+      const show_btn = !!course.on || ["p", "c"].some((w) => D[w] && (D[w].items || []).length > 0);
+      return json({ ok: true, show_btn, day, today, name, birth: D._birth || null, course, child: hasChild ? { name: person.child_name, birth: person.child_birth || null } : null, pin_set: !!(person && person.pin_hash), data: { p: D.p, c: D.c }, qs, stages: CD_STAGES, mode: course.on ? course.day === 1 && course.prev ? "return" : course.day === course.of && course.of > 1 ? "end" : "course" : "break", act });
     }
     if (P === "/cd/status" && request.method === "POST") {
       const w = String(body.who || "p");
