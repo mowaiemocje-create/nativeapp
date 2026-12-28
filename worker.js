@@ -6681,6 +6681,15 @@ var worker_default = {
         }
         const rs = await env.DB.prepare("SELECT id, to_email, auto_armed, student_name, start_date, created_by, created_at, sent_at, error, deposit_at, deposit_by, lang, child, start_time, price, deposit, currency, paid_total, paid_at, paid_by, paid_amount, paid_method, paid_rest, status, status_at, status_note, orig_start, events, gcal_event_id, gcal_days, kind, sys, days, pay_account, pay_due, pay_by, extra, pay_mode, cash_on, variants, pick_token, picked, picked_at, payee FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 ORDER BY start_date IS NULL DESC, start_date DESC LIMIT 600").all();
         try {
+          for (const x of rs.results || []) {
+            if (x.start_date && x.start_date >= new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10)) {
+              x.ct_days = await resCtDays(env, x) || null;
+            }
+            x.days_eff = x.ct_days || x.days || resKindDays(x);
+          }
+        } catch (e) {
+        }
+        try {
           const ra = (await env.DB.prepare("SELECT id, remind_at FROM course_reminders WHERE remind_at IS NOT NULL").all()).results || [];
           const m = {};
           ra.forEach((x) => m[x.id] = x.remind_at);
@@ -7193,7 +7202,7 @@ var worker_default = {
               people.push({ uid, created: c.created, sys: c.sys, no: c.no, kind: c.kind || c.m_kind || "", day: idx + 1, ndays: ds.length || c.days || null, from, to, gap, courses: L });
             }
           }
-          const resDays = /* @__PURE__ */ __name((r) => {
+          const resDays2 = /* @__PURE__ */ __name((r) => {
             const out = [];
             let x = String(r.start_date).slice(0, 10);
             const n = Math.max(1, Number(r.days) || 1);
@@ -7203,7 +7212,7 @@ var worker_default = {
             }
             return out;
           }, "resDays");
-          const resAct = RES.map((r) => ({ r, ds: resDays(r) })).filter((o) => o.ds.includes(d));
+          const resAct = RES.map((r) => ({ r, ds: resDays2(r) })).filter((o) => o.ds.includes(d));
           if (resAct.length) {
             let em = {};
             try {
@@ -21519,6 +21528,35 @@ async function ofFluencySend(env, b, who) {
 }
 __name(ofFluencySend, "ofFluencySend");
 __name2(ofFluencySend, "ofFluencySend");
+async function resCtDays(env, r) {
+  try {
+    const em = String(r.to_email || "").toLowerCase(), sd = String(r.start_date || "").slice(0, 10);
+    if (em && /^\d{4}-\d{2}-\d{2}$/.test(sd)) {
+      const a = ofAddDays(sd, -10), b = ofAddDays(sd, 10);
+      const c = await env.DB.prepare("SELECT start, end_date, days FROM course_contract WHERE lower(email) = ? AND start BETWEEN ? AND ? ORDER BY ABS(julianday(start) - julianday(?)) LIMIT 1").bind(em, a, b, sd).first();
+      if (c) {
+        let n = Number(c.days) || 0;
+        if (!n && c.end_date) {
+          n = 0;
+          for (let d = c.start; d <= c.end_date && n < 30; d = ofAddDays(d, 1)) if ((/* @__PURE__ */ new Date(d + "T12:00:00Z")).getUTCDay() !== 0) n++;
+        }
+        if (n) return n;
+      }
+    }
+  } catch (e) {
+  }
+  return 0;
+}
+__name(resCtDays, "resCtDays");
+function resKindDays(r) {
+  const k = String((r.kind || "") + " " + (r.sys || ""));
+  return /refresh/i.test(k) ? 1 : /upłynn|uplynn|fluency|\bU1|\bU2|FIX|\bK[12]\b/i.test(k) ? 3 : 6;
+}
+__name(resKindDays, "resKindDays");
+async function resDays(env, r) {
+  return await resCtDays(env, r) || Number(r.days) || resKindDays(r);
+}
+__name(resDays, "resDays");
 async function ofFluGcalSync(env, id, old, want, by) {
   let gcal = null;
   try {
@@ -21532,9 +21570,9 @@ async function ofFluGcalSync(env, id, old, want, by) {
       if (want) gcal = "moved";
     }
     if (want && r.start_date && !r.gcal_event_id) {
-      const g = await gcalCourseInsert(env, r, r.days || 1, r.gcal_by || by);
+      const nd = await resDays(env, r), g = await gcalCourseInsert(env, r, nd, r.gcal_by || by);
       if (g.status === "ok") {
-        await env.DB.prepare("UPDATE course_reminders SET gcal_event_id = ?, gcal_days = ?, gcal_by = ? WHERE id = ?").bind(g.id, r.days || 1, r.gcal_by || by, id).run();
+        await env.DB.prepare("UPDATE course_reminders SET gcal_event_id = ?, gcal_days = ?, gcal_by = ? WHERE id = ?").bind(g.id, nd, r.gcal_by || by, id).run();
         gcal = "ok";
       } else gcal = g.status === "not_configured" ? "Kalendarz Google nie jest skonfigurowany" : g.error || "b\u0142\u0105d kalendarza";
     } else if (want && !r.start_date) gcal = "bez daty \u2014 dodasz po ustaleniu terminu";
@@ -22209,7 +22247,7 @@ async function ofLifecycle(env, r, act, b, who, now) {
       ev.push({ t: now, a: "gcal-off", by });
     } else {
       if (!ymdOk(r.start_date)) return { ok: false, error: "Najpierw ustal termin kursu \u2014 bez daty nie da si\u0119 doda\u0107 do kalendarza" };
-      const days = Math.max(1, Math.min(14, parseInt(b.days, 10) || r.gcal_days || r.days || 5)), tm = tmOk(b.time) || r.start_time || null;
+      const days = Math.max(1, Math.min(14, await resCtDays(env, r) || parseInt(b.days, 10) || r.days || resKindDays(r))), tm = tmOk(b.time) || r.start_time || null;
       const inv = b.invite != null ? b.invite ? 1 : 0 : r.gcal_invite ? 1 : 0;
       const g = await gcalCourseInsert(env, Object.assign({}, r, { start_time: tm, gcal_invite: inv }, /@/.test(String(b.invite_email || "")) ? { to_email: String(b.invite_email).trim().slice(0, 160) } : {}), days, by);
       b.__g = g;
@@ -22229,7 +22267,7 @@ async function ofLifecycle(env, r, act, b, who, now) {
         upd.gcal_event_id = null;
       } else if (upd.start_date && upd.start_date !== r.start_date || upd.start_time && upd.start_time !== r.start_time) {
         await gcalDelete(env, r.gcal_event_id);
-        const g = await gcalCourseInsert(env, Object.assign({}, r, upd), r.gcal_days || r.days || 5, r.gcal_by || by);
+        const g = await gcalCourseInsert(env, Object.assign({}, r, upd), await resDays(env, Object.assign({}, r, upd)), r.gcal_by || by);
         upd.gcal_event_id = g.status === "ok" ? g.id : null;
       }
     } catch (e) {
@@ -26414,7 +26452,7 @@ async function gcalAllDayFix(env) {
   }
   for (const r of rows.slice(0, 40)) {
     try {
-      const days = r.gcal_days || r.days || 5;
+      const days = r.gcal_days || await resDays(env, r);
       const g = await gcalCourseInsert(env, r, days, r.gcal_by || r.created_by);
       if (g.status === "ok") {
         await gcalDelete(env, r.gcal_event_id);
