@@ -5679,6 +5679,7 @@ var worker_default = {
     if (url.hostname === "ns.nowamowa.com" || url.hostname === "nsapp.nowamowa.com") return nsFrontGate(request, env, ctx, url);
     if (/(^|\.)nowamowa\.com$/i.test(url.hostname) && !/^ask\./i.test(url.hostname)) return fetch(request);
     devNote(request, url);
+    await devNoteBody(request, url);
     if (url.pathname === "/yt/playlist") return ytPlaylist(url, env);
     if (url.pathname === "/dopytanie" || url.pathname === "/quiz" || url.pathname === "/quiz/" || url.pathname === "/more" || url.pathname === "/more/" || url.pathname === "/dopytanie/save" || url.pathname === "/dopytanie/audio") return handleFuPublic(request, env, ctx, url);
     if (url.pathname.startsWith("/surveys/followup")) return handleFollowup(request, env, ctx, url);
@@ -7066,6 +7067,16 @@ var worker_default = {
         else await env.DB.prepare("INSERT OR REPLACE INTO bday_sent (uid, yr, by_email, at) VALUES (?,?,?,?)").bind(uid, yr, String(who.email || "").toLowerCase(), Math.floor(Date.now() / 1e3)).run();
         return json({ ok: true });
       }
+      if (url.pathname === "/admin/survey-births" && request.method === "GET") {
+        const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
+        try {
+          return json(Object.assign({ ok: true }, await sbSync(env)));
+        } catch (e) {
+          return json({ ok: false, error: String(e.message || e).slice(0, 200) });
+        }
+      }
       if (url.pathname === "/today/birthdays" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
@@ -7075,16 +7086,17 @@ var worker_default = {
         for (let k = 0; k < 8; k++) mds.push(ofAddDays(d, k).slice(5, 10));
         const me = String(who.email || "").toLowerCase(), mine = who.admin && url.searchParams.get("all") !== "0" ? null : me;
         let out = [];
+        const SBM = await sbMap(env), sbIds = Object.keys(SBM);
         try {
           const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
           await pg.connect();
           try {
             const rows = (await pg.query(`SELECT * FROM (SELECT u.id::text AS id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, COALESCE(u.first_name,'') AS first, LOWER(COALESCE(u.email,'')) AS email, COALESCE(to_jsonb(u) ->> 'phone','') AS phone, COALESCE(u.country,'') AS country,
-                LEFT(COALESCE(to_jsonb(u) ->> 'birthdate', to_jsonb(u) ->> 'birth_date', to_jsonb(u) ->> 'birthday', ''), 10) AS b, u.students_group_id
-              FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL) x WHERE SUBSTRING(x.b, 6, 5) = ANY($1::text[])
+                LEFT(COALESCE(sb.b, to_jsonb(u) ->> 'birthdate', to_jsonb(u) ->> 'birth_date', to_jsonb(u) ->> 'birthday', ''), 10) AS b, (sb.b IS NOT NULL) AS sv, u.students_group_id
+              FROM users u LEFT JOIN unnest($4::text[], $5::text[]) AS sb(uid, b) ON sb.uid = u.id::text WHERE u.role = 'student' AND u.deleted_at IS NULL) x WHERE SUBSTRING(x.b, 6, 5) = ANY($1::text[])
               AND EXISTS (SELECT 1 FROM visit_dates vd WHERE vd.student_id::text = x.id AND (to_jsonb(vd) ->> 'deleted_at') IS NULL AND vd.date::date BETWEEN ($3::date - 14) AND ($3::date + 14)) /* tylko kursanci w trakcie harmonogramu */
-              ${mine ? "AND x.students_group_id IN (SELECT sgu.students_group_id FROM students_groups_users sgu JOIN users t ON t.id = sgu.user_id WHERE LOWER(t.email) = $2)" : "AND $2::text IS NULL"}`, mine ? [mds, mine, d] : [mds, null, d])).rows;
-            out = rows.map((r) => ({ id: r.id, name: r.name, first: r.first, email: r.email, phone: r.phone, country: r.country, birth: r.b, md: r.b.slice(5, 10) }));
+              ${mine ? "AND x.students_group_id IN (SELECT sgu.students_group_id FROM students_groups_users sgu JOIN users t ON t.id = sgu.user_id WHERE LOWER(t.email) = $2)" : "AND $2::text IS NULL"}`, [mds, mine ? mine : null, d, sbIds, sbIds.map((k) => SBM[k])])).rows;
+            out = rows.map((r) => ({ id: r.id, name: r.name, first: r.first, email: r.email, phone: r.phone, country: r.country, birth: r.b, birth_src: r.sv ? "ankieta" : "profil", md: r.b.slice(5, 10) }));
           } finally {
             try {
               await pg.end();
@@ -8451,7 +8463,7 @@ var worker_default = {
           for (const r of await q("SELECT uid, kind, start, end_date, days, days_max, name, email FROM course_contract WHERE start BETWEEN ? AND ?", f0, to))
             E.push({ d: String(r.start).slice(0, 10), t: "ct_span", uid: r.uid, name: r.name, email: String(r.email || "").toLowerCase(), end: r.end_date ? String(r.end_date).slice(0, 10) : "", days: r.days || null, days_max: r.days_max || null, kind: r.kind || "", txt: "umowa: " + (r.kind || "kurs") + " " + r.start + (r.end_date ? "\u2013" + r.end_date : "") + (r.days ? " \xB7 " + r.days + " dni" : "") });
         }
-        const EM = {}, UN = {}, BD = [];
+        const EM = {}, UN = {}, BD = [], SBM = await sbMap(env);
         try {
           const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
           await pg.connect();
@@ -8459,6 +8471,7 @@ var worker_default = {
             for (const u of (await pg.query(`SELECT u.id::text AS id, LOWER(u.email) AS email, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, LEFT(COALESCE(to_jsonb(u) ->> 'birthdate', to_jsonb(u) ->> 'birth_date', ''), 10) AS birth FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL`)).rows) {
               if (u.email) EM[u.email] = { uid: u.id, name: u.name };
               UN[u.id] = u.name;
+              if (SBM[u.id]) u.birth = SBM[u.id];
               if (/^\d{4}-\d{2}-\d{2}$/.test(u.birth || "")) BD.push({ uid: u.id, name: u.name, birth: u.birth });
             }
           } finally {
@@ -9089,6 +9102,50 @@ var worker_default = {
           } catch (e) {
           }
         }
+      }
+      if (url.pathname === "/admin/course-suggest" && request.method === "POST") {
+        let b = {};
+        try {
+          b = await request.json();
+        } catch (e) {
+        }
+        const who = await contactAuth(env, b.ns_token, b.ns_email, b.ns_server);
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (!who.admin) return json({ error: "Tylko admin" }, 403);
+        const ids = [...new Set((b.ids || []).map(String).filter((x) => /^\d+$/.test(x)))].slice(0, 600);
+        const out = {};
+        if (!ids.length) return json({ ok: true, people: out });
+        const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+        await pg.connect();
+        try {
+          for (const u of (await pg.query(`SELECT id::text AS id, lower(email) AS email, created_at::date::text AS created FROM users WHERE id::text = ANY($1::text[])`, [ids])).rows) out[u.id] = { email: u.email || "", created: u.created || "", rec: [], ct: [], res: [] };
+          for (const r of (await pg.query(`SELECT r.user_id::text AS u, COALESCE(r.date, r.created_at::date)::text AS d, COUNT(*)::int AS n FROM records r WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL AND r.user_id::text = ANY($1::text[]) GROUP BY 1, 2 ORDER BY 1, 2`, [ids])).rows) {
+            const o = out[r.u];
+            if (o && o.rec.length < 400) o.rec.push([r.d, r.n]);
+          }
+        } finally {
+          try {
+            await pg.end();
+          } catch (e) {
+          }
+        }
+        const em = {};
+        Object.keys(out).forEach((k) => {
+          if (out[k].email) (em[out[k].email] = em[out[k].email] || []).push(k);
+        });
+        const E = Object.keys(em);
+        for (let i = 0; i < E.length; i += 80) {
+          const part = E.slice(i, i + 80), ph = part.map(() => "?").join(",");
+          try {
+            for (const c of (await env.DB.prepare(`SELECT lower(email) AS email, start, end_date, days, kind FROM course_contract WHERE lower(email) IN (${ph})`).bind(...part).all()).results || []) (em[c.email] || []).forEach((k) => out[k].ct.push({ start: c.start, end: c.end_date || "", days: c.days || null, kind: c.kind || "" }));
+          } catch (e) {
+          }
+          try {
+            for (const c of (await env.DB.prepare(`SELECT lower(to_email) AS email, start_date, days, gcal_days, kind, sys FROM course_reminders WHERE COALESCE(cancelled, 0) = 0 AND lower(to_email) IN (${ph})`).bind(...part).all()).results || []) (em[c.email] || []).forEach((k) => out[k].res.push({ start: c.start_date, days: c.days || c.gcal_days || null, kind: c.kind || "", sys: c.sys || "" }));
+          } catch (e) {
+          }
+        }
+        return json({ ok: true, people: out });
       }
       if (url.pathname === "/course-last" && request.method === "GET") {
         const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
@@ -10432,6 +10489,8 @@ var worker_default = {
     ctx.waitUntil(speedMonTick(env).catch(() => {
     }));
     ctx.waitUntil(svfRetryTick(env).catch(() => {
+    }));
+    ctx.waitUntil(sbTick(env).catch(() => {
     }));
     ctx.waitUntil(nsStoriesPrivateTick(env).catch(() => {
     }));
@@ -12681,9 +12740,19 @@ __name(contactAuth, "contactAuth");
 var DEV_HDR = /* @__PURE__ */ new Map();
 var DEV_CACHE = /* @__PURE__ */ new Map();
 var DEV_ENF = { v: null, at: 0 };
-function devNote(request, url) {
+async function devNoteBody(request, url) {
   try {
-    const tk = url.searchParams.get("ns_token") || request.headers.get("X-NS-Auth") || "";
+    if (request.method !== "POST" || url.searchParams.get("ns_token") || request.headers.get("X-NS-Auth") || !request.headers.get("X-Device")) return;
+    if (!/json/i.test(request.headers.get("Content-Type") || "")) return;
+    const b = await request.clone().json().catch(() => null);
+    if (b && b.ns_token) devNote(request, url, String(b.ns_token));
+  } catch (e) {
+  }
+}
+__name(devNoteBody, "devNoteBody");
+function devNote(request, url, tk0) {
+  try {
+    const tk = tk0 || url.searchParams.get("ns_token") || request.headers.get("X-NS-Auth") || "";
     if (!tk) return;
     DEV_HDR.set(tk, { k: String(request.headers.get("X-Device") || "").slice(0, 200), ua: String(request.headers.get("User-Agent") || "").slice(0, 300), ip: request.headers.get("CF-Connecting-IP") || "", city: request.cf && request.cf.city || "", country: request.cf && request.cf.country || "", path: url.pathname });
     if (DEV_HDR.size > 800) DEV_HDR.delete(DEV_HDR.keys().next().value);
@@ -19472,6 +19541,116 @@ function svParseBirth(v) {
   return "";
 }
 __name(svParseBirth, "svParseBirth");
+function sbDate(v) {
+  let t = String(v == null ? "" : v).trim(), y, m, d, x;
+  if (/^\d{5}$/.test(t) && +t > 5e3 && +t < 6e4) t = new Date(Date.UTC(1899, 11, 30) + +t * 864e5).toISOString().slice(0, 10);
+  if (x = t.match(/^(\d{4})[.\/-](\d{1,2})[.\/-](\d{1,2})(?!\d)/)) {
+    y = +x[1];
+    m = +x[2];
+    d = +x[3];
+  } else if (x = t.match(/^(\d{1,2})\s*[.\/-]\s*(\d{1,2})\s*[.\/-]\s*(\d{4})(?!\d)/)) {
+    d = +x[1];
+    m = +x[2];
+    y = +x[3];
+  } else return "";
+  const D = new Date(Date.UTC(y, m - 1, d));
+  if (y < 1920 || y > (/* @__PURE__ */ new Date()).getUTCFullYear() - 2 || D.getUTCMonth() !== m - 1 || D.getUTCDate() !== d) return "";
+  return D.toISOString().slice(0, 10);
+}
+__name(sbDate, "sbDate");
+function sbPick(R, links, users, hidden) {
+  const H = (R.header || []).map((h) => String(h || "").trim().toLowerCase()), fi = /* @__PURE__ */ __name((re) => H.findIndex((h) => re.test(h)), "fi"), iB = fi(/^data urodzenia(?! dziecka)/), iC = fi(/data urodzenia dziecka/);
+  const W = /* @__PURE__ */ __name((t) => String(t || "").toLowerCase().replace(/ł/g, "l").normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z]+/).filter((x) => x.length >= 3), "W");
+  const byEm = {}, byId = {};
+  users.forEach((u) => {
+    byId[u.id] = u;
+    const e = String(u.email || "").toLowerCase().trim();
+    if (e) byEm[e] = u;
+  });
+  const out = {}, skipped = [], dn = /* @__PURE__ */ __name((v) => {
+    const x = String(v || ""), a = x.match(/(\d{4})[.\/-](\d{1,2})[.\/-](\d{1,2})/), b = x.match(/(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})/);
+    return a ? +a[1] * 1e4 + +a[2] * 100 + +a[3] : b ? +b[3] * 1e4 + +b[2] * 100 + +b[1] : 0;
+  }, "dn");
+  for (const r of R.rows || []) {
+    const key = svKey(r);
+    if (hidden.has(key)) continue;
+    const linked = Object.prototype.hasOwnProperty.call(links, key);
+    if (linked && !links[key]) continue;
+    const u = linked ? byId[String(links[key])] : byEm[String(r[1] || "").trim().toLowerCase()];
+    if (!u) continue;
+    let nm;
+    try {
+      nm = svNameOf(r);
+    } catch (e) {
+      continue;
+    }
+    const b = sbDate(nm.child ? r[iC] : r[iB]);
+    if (!b) continue;
+    if (!linked) {
+      const a = W(u.first).length ? W(u.first) : W(u.name), z = W(nm.name);
+      if (!a.some((x) => z.includes(x))) {
+        skipped.push({ uid: u.id, ns: u.name, survey: nm.name, birth: b });
+        continue;
+      }
+    }
+    const sd = dn(r[0]), p0 = out[u.id];
+    if (p0 && (p0.linked !== linked ? p0.linked : p0.sd > sd)) continue;
+    out[u.id] = { birth: b, key, name: nm.name, linked, sd };
+  }
+  return { out, skipped };
+}
+__name(sbPick, "sbPick");
+async function sbTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS survey_birth (uid TEXT PRIMARY KEY, birth TEXT NOT NULL, row_key TEXT, at INTEGER)").run();
+}
+__name(sbTable, "sbTable");
+async function sbSync(env) {
+  await sbTable(env);
+  await svLinksTable(env);
+  await sstTable(env);
+  const links = {};
+  for (const x of (await env.DB.prepare("SELECT row_key, ns_student_id FROM survey_links").all()).results || []) links[x.row_key] = x.ns_student_id;
+  const hidden = new Set(((await env.DB.prepare("SELECT row_key FROM survey_hidden").all()).results || []).map((x) => x.row_key));
+  const R = await svRowsEdited(env, links);
+  if (!R || !R.ok || !(R.rows || []).length) throw new Error(R && R.error || "brak ankiet");
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  let users;
+  try {
+    users = (await pg.query(`SELECT u.id::text AS id, COALESCE(u.email,'') AS email, COALESCE(u.first_name,'') AS first, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name, LEFT(COALESCE(to_jsonb(u) ->> 'birthdate', ''), 10) AS b FROM users u WHERE u.role = 'student' AND u.deleted_at IS NULL`)).rows;
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  const { out, skipped } = sbPick(R, links, users, hidden), at = Math.floor(Date.now() / 1e3), ids = Object.keys(out);
+  const old = {};
+  for (const r of (await env.DB.prepare("SELECT uid, birth FROM survey_birth").all()).results || []) old[r.uid] = r.birth;
+  const st = ids.filter((id) => old[id] !== out[id].birth).map((id) => env.DB.prepare("INSERT INTO survey_birth (uid, birth, row_key, at) VALUES (?,?,?,?) ON CONFLICT(uid) DO UPDATE SET birth = excluded.birth, row_key = excluded.row_key, at = excluded.at").bind(id, out[id].birth, out[id].key, at)).concat(Object.keys(old).filter((id) => !out[id]).map((id) => env.DB.prepare("DELETE FROM survey_birth WHERE uid = ?").bind(id)));
+  for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+  const diff = users.filter((u) => out[u.id] && u.b !== out[u.id].birth).map((u) => ({ uid: u.id, name: u.name, ns: u.b || "", survey: out[u.id].birth }));
+  const res = { at, students: users.length, from_survey: ids.length, changed: st.length, ns_empty: diff.filter((x) => !x.ns).length, ns_other: diff.filter((x) => x.ns).length, no_date: users.filter((u) => !out[u.id] && !u.b).length, skipped: skipped.length };
+  await appSettingSet(env, "survey_birth_last", JSON.stringify(res));
+  return Object.assign({ diff, skipped_list: skipped }, res);
+}
+__name(sbSync, "sbSync");
+async function sbTick(env) {
+  const h = (/* @__PURE__ */ new Date()).toISOString().slice(0, 13);
+  if (await appSettingGet(env, "survey_birth_hour") === h) return;
+  await appSettingSet(env, "survey_birth_hour", h);
+  await sbSync(env);
+}
+__name(sbTick, "sbTick");
+async function sbMap(env) {
+  const o = {};
+  try {
+    for (const r of (await env.DB.prepare("SELECT uid, birth FROM survey_birth").all()).results || []) o[r.uid] = r.birth;
+  } catch (e) {
+  }
+  return o;
+}
+__name(sbMap, "sbMap");
 async function svBirthMap(env, U) {
   const out = {};
   let R;
@@ -26530,7 +26709,7 @@ __name2(gcalDelete, "gcalDelete");
 async function handleCallDaysList(request, env, url) {
   const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
-  if (who.forbidden) return json({ error: "Dni telefon\xF3w wyznacza trener" }, 403);
+  if (who.forbidden) return json({ error: who.device ? "To urz\u0105dzenie czeka na zatwierdzenie (panel trenera \u2192 Zaufane urz\u0105dzenia)" : "Dni telefon\xF3w wyznacza trener", device: !!who.device }, 403);
   await ensureCallDaysTable(env);
   const sid = url.searchParams.get("ns_student_id");
   const rows = sid ? (await env.DB.prepare("SELECT * FROM call_days WHERE ns_student_id = ? ORDER BY day, time").bind(String(sid)).all()).results || [] : (await env.DB.prepare("SELECT * FROM call_days WHERE day >= ? ORDER BY day, time LIMIT 1000").bind(new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10)).all()).results || [];
@@ -26549,7 +26728,7 @@ async function handleCallDaysAction(request, env, action) {
   }
   const who = await contactAuth(env, body.ns_token, body.ns_email, body.ns_server);
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
-  if (who.forbidden) return json({ error: "Dni telefon\xF3w wyznacza trener" }, 403);
+  if (who.forbidden) return json({ error: who.device ? "To urz\u0105dzenie czeka na zatwierdzenie (panel trenera \u2192 Zaufane urz\u0105dzenia)" : "Dni telefon\xF3w wyznacza trener", device: !!who.device }, 403);
   await ensureCallDaysTable(env);
   if (action === "save") {
     const days = (Array.isArray(body.days) ? body.days : [body.day]).map((d) => String(d || "").slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
