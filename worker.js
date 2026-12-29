@@ -9103,6 +9103,7 @@ var worker_default = {
           }
         }
       }
+      if (url.pathname === "/admin/ai-ask" && request.method === "POST") return handleAiAsk(request, env, ctx);
       if (url.pathname === "/admin/course-suggest" && request.method === "POST") {
         let b = {};
         try {
@@ -26706,6 +26707,428 @@ async function gcalDelete(env, eventId) {
 }
 __name(gcalDelete, "gcalDelete");
 __name2(gcalDelete, "gcalDelete");
+var AIQ_TABLES = {
+  ai_kursanci: "kursanci z NS (konto w aplikacji): id, imie, nazwisko, email, telefon, miasto, kraj, data_urodzenia, grupa (nazwa grupy NS = oddzia\u0142/trener), utworzono (data za\u0142o\u017Cenia konta), rola, plec (K/M \u2014 z imienia, przybli\u017Cone)",
+  ai_kursy: "kursy (jeden wiersz = jeden kurs kursanta): kursant_id (= ai_kursanci.id), kursant, nr (1 = pierwszy kurs), system (BASIC/U1/U1K/FIX/K1/K2/FULL/Refresh/online), rodzaj (np. 'Kurs podstawowy', 'Kurs up\u0142ynniania'), start (pierwszy dzie\u0144 kursu YYYY-MM-DD), koniec, dni (liczba dni), zrodlo_dat ('r\u0119cznie','umowa','rezerwacja','online' = potwierdzone; inne = oszacowane z harmonogramu), start_harmonogramu, cena, waluta, kraj, miasto, trener_id, wiek (w dniu kursu), online (1 = kurs online/sesje)",
+  ai_nagrania: "nagrania kursant\xF3w (zagregowane na osob\u0119): kursant_id, liczba, dni_z_nagraniami, pierwsze (data), ostatnie (data), miesiace_z_nagraniami (ile r\xF3\u017Cnych miesi\u0119cy)",
+  ai_nagrania_dzien: "nagrania DZIE\u0143 PO DNIU: kursant_id, data ('YYYY-MM-DD'), liczba (nagra\u0144 tego dnia) \u2014 do \u0142\u0105czenia z dziennikiem dnia (ai_dziennik.data) i do liczenia nagra\u0144 w okresach po kursie",
+  ai_nagrania_kat: "nagrania wg KATEGORII i miesi\u0105ca: kursant_id, miesiac ('YYYY-MM'), kategoria (nazwa kategorii nagrania, np. \u0107wiczenie/sklep/telefon), liczba",
+  ai_dzienniki: "DZIENNIK w aplikacji NS \u2014 pytanie o SAMOPOCZUCIE W ROZMOWACH danego dnia, wg miesi\u0105ca: kursant_id, miesiac ('YYYY-MM'), samopoczucie_w_rozmowach (nazwa, puste gdy nie podano), liczba (wpis\xF3w)",
+  ai_dziennik: "DZIENNIK DZIE\u0143 PO DNIU (oba dzienniki po\u0142\u0105czone po dacie) \u2014 jeden wiersz = kursant i dzie\u0144: kursant_id, data, samopoczucie_dnia + skad_samopoczucie (dziennik dnia w aplikacji), samopoczucie_w_rozmowach + dlaczego_w_rozmowach (dziennik NS), stara_mowa (1 = u\u017Cywa\u0142 starej mowy), medytacje (liczba), sen_godz, zmeczenie, motywacja, aktywnosc (aktywno\u015B\u0107 fizyczna), kawa (liczba kaw), alkohol, stres, kotwice (liczba u\u017Cy\u0107 kotwicy), wizualizacje (liczba), utrata_kontroli (liczba), spozniony (1 = wpis po czasie), komentarz_trenera, inne (pozosta\u0142e pola wpisu jako JSON \u2014 json_extract(inne, '$.nazwa')), notatka (teksty z wpis\xF3w)",
+  ai_nagrania_odczucie: "ODCZUCIE ZAZNACZONE PRZY NAGRANIU w aplikacji (jak si\u0119 czu\u0142 w trakcie tej rozmowy/\u0107wiczenia) wg miesi\u0105ca: kursant_id, miesiac ('YYYY-MM'), odczucie (warto\u015B\u0107 z aplikacji), liczba (nagra\u0144)",
+  ai_samopoczucia: "s\u0142ownik nazw samopoczu\u0107 z aplikacji: id, nazwa",
+  ai_meta: "stan kopii danych (techniczne): k, v",
+  course_reminders: "REZERWACJE kurs\xF3w: to_email (e-mail kursanta), to_name, start_date (YYYY-MM-DD), days, kind, sys, status, cancelled (1 = anulowana), deposit_at / paid_at itp. (zadatek, zap\u0142ata), created_at",
+  course_contract: "UMOWY: uid (= ai_kursanci.id), name, email, kind, start, end_date, days, days_max, created_at / at",
+  consultations: "KONSULTACJE (rozmowy przed kursem)",
+  survey_online: "ANKIETY wype\u0142nione online (odpowiedzi w JSON)",
+  sv_followup: "DOPYTANIA / quiz po konsultacji: email, name, lang, status, sent_at, answered_at",
+  call_days: "UM\xD3WIONE TELEFONY kursant\u2192trener: ns_student_id (= ai_kursanci.id), student_name, day, time, trainer_name, called (1 zadzwoni\u0142, 0 nie, NULL nieodhaczone)",
+  legacy_courses: "kursy ze STAREJ BAZY (sprzed aplikacji)",
+  legacy_leads: "osoby ze STAREJ BAZY (zg\u0142oszenia)",
+  issued_documents: "wystawione dokumenty / za\u015Bwiadczenia",
+  student_symptoms: "objawy zg\u0142oszone przez kursant\xF3w",
+  cd_play: "ods\u0142uchy materia\u0142\xF3w z dziennika kursu"
+};
+var AIQ_VALS = { ai_nagrania_kat: ["kategoria"], ai_kursy: ["system", "rodzaj", "zrodlo_dat", "kraj", "waluta"], ai_kursanci: ["kraj", "grupa", "rola"], ai_dzienniki: ["samopoczucie_w_rozmowach"], ai_dziennik: ["samopoczucie_dnia"], ai_nagrania_odczucie: ["odczucie"], course_reminders: ["kind", "sys", "status"], course_contract: ["kind"] };
+var AIQ_SECRET_COL = /password|token|secret|otp|salt|hash|key|code|cookie|session_id/i;
+async function aiqNote(env, k, v) {
+  try {
+    await env.DB.prepare("INSERT OR REPLACE INTO ai_meta (k, v) VALUES (?, ?)").bind("st_" + k, String(v).slice(0, 500)).run();
+  } catch (e) {
+  }
+}
+__name(aiqNote, "aiqNote");
+async function aiqSnapshot(env, force) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_meta (k TEXT PRIMARY KEY, v TEXT)").run();
+  const at = Number((await env.DB.prepare("SELECT v FROM ai_meta WHERE k = 'snap_at'").first() || {}).v || 0);
+  const hasNew = (await env.DB.prepare("SELECT v FROM ai_meta WHERE k = 'schema_v'").first().catch(() => null) || {}).v === "6";
+  if (!force && hasNew && Date.now() - at < 30 * 6e4) return at;
+  globalThis.__AIQ_SCH = null;
+  await env.DB.batch([
+    env.DB.prepare("DROP TABLE IF EXISTS ai_kursanci"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_kursy"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_nagrania"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_nagrania_kat"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_dzienniki"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_dziennik"),
+    env.DB.prepare("CREATE TABLE ai_dziennik (kursant_id TEXT, data TEXT, samopoczucie_dnia TEXT, skad_samopoczucie TEXT, samopoczucie_w_rozmowach TEXT, dlaczego_w_rozmowach TEXT, stara_mowa, medytacje, sen_godz, zmeczenie, motywacja, aktywnosc, kawa, alkohol, stres, kotwice, wizualizacje, utrata_kontroli, spozniony, komentarz_trenera TEXT, inne TEXT, notatka TEXT)"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_nagrania_dzien"),
+    env.DB.prepare("CREATE TABLE ai_nagrania_dzien (kursant_id TEXT, data TEXT, liczba INTEGER)"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_nagrania_odczucie"),
+    env.DB.prepare("DROP TABLE IF EXISTS ai_samopoczucia"),
+    env.DB.prepare("CREATE TABLE ai_nagrania_kat (kursant_id TEXT, miesiac TEXT, kategoria TEXT, liczba INTEGER)"),
+    env.DB.prepare("CREATE TABLE ai_dzienniki (kursant_id TEXT, miesiac TEXT, samopoczucie_w_rozmowach TEXT, liczba INTEGER)"),
+    env.DB.prepare("CREATE TABLE ai_samopoczucia (id TEXT PRIMARY KEY, nazwa TEXT)"),
+    env.DB.prepare("CREATE TABLE ai_kursanci (id TEXT PRIMARY KEY, imie TEXT, nazwisko TEXT, email TEXT, telefon TEXT, miasto TEXT, kraj TEXT, data_urodzenia TEXT, grupa TEXT, utworzono TEXT, rola TEXT, plec TEXT)"),
+    env.DB.prepare("CREATE TABLE ai_kursy (kursant_id TEXT, kursant TEXT, nr INTEGER, system TEXT, rodzaj TEXT, start TEXT, koniec TEXT, dni INTEGER, zrodlo_dat TEXT, start_harmonogramu TEXT, cena REAL, waluta TEXT, kraj TEXT, miasto TEXT, trener_id TEXT, wiek INTEGER, online INTEGER)"),
+    env.DB.prepare("CREATE TABLE ai_nagrania (kursant_id TEXT PRIMARY KEY, liczba INTEGER, dni_z_nagraniami INTEGER, pierwsze TEXT, ostatnie TEXT, miesiace_z_nagraniami INTEGER)")
+  ]);
+  const insJson = /* @__PURE__ */ __name(async (table, ncol, rows) => {
+    let part = [], len = 0;
+    const flush = /* @__PURE__ */ __name(async () => {
+      if (!part.length) return;
+      const cols = Array.from({ length: ncol }, (_, i) => "json_extract(value, '$[" + i + "]')").join(", ");
+      await env.DB.prepare("INSERT INTO " + table + " SELECT " + cols + " FROM json_each(?)").bind(JSON.stringify(part)).run();
+      part = [];
+      len = 0;
+    }, "flush");
+    for (const r of rows) {
+      const js = JSON.stringify(r);
+      if (len + js.length > 9e5) await flush();
+      part.push(r);
+      len += js.length + 1;
+    }
+    await flush();
+  }, "insJson");
+  const insMany = /* @__PURE__ */ __name(async (table, ncol, rows) => {
+    const per = Math.max(1, Math.floor(99 / ncol)), stm = [];
+    for (let i = 0; i < rows.length; i += per) {
+      const part = rows.slice(i, i + per);
+      stm.push(env.DB.prepare("INSERT INTO " + table + " VALUES " + part.map(() => "(" + Array(ncol).fill("?").join(",") + ")").join(",")).bind(...part.flat()));
+    }
+    for (let i = 0; i < stm.length; i += 90) await env.DB.batch(stm.slice(i, i + 90));
+  }, "insMany");
+  const ins = /* @__PURE__ */ __name(async (sql, rows) => {
+    for (let i = 0; i < rows.length; i += 80) await env.DB.batch(rows.slice(i, i + 80).map((r) => env.DB.prepare(sql).bind(...r)));
+  }, "ins");
+  const pg = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  await pg.connect();
+  try {
+    const U = (await pg.query(`SELECT u.id::text AS id, u.first_name, u.last_name, lower(u.email) AS email, u.phone, to_jsonb(u) ->> 'city' AS city, u.country, (to_jsonb(u) ->> 'birthdate') AS bd, g.name AS grp, u.created_at::date::text AS created, u.role FROM users u LEFT JOIN students_groups g ON g.id = u.students_group_id WHERE u.deleted_at IS NULL`)).rows;
+    const sex = /* @__PURE__ */ __name((n) => {
+      const f = String(n || "").trim().split(/\s+/)[0].toLowerCase();
+      if (!f) return "";
+      if (/^(kuba|barnaba|bonawentura|kosma|jarema|dyzma|sasza|misza|nikita|luca|andrea)$/.test(f)) return "M";
+      return /a$/.test(f) ? "K" : "M";
+    }, "sex");
+    await insJson("ai_kursanci", 12, U.map((u) => [u.id, u.first_name || "", u.last_name || "", u.email || "", u.phone || "", u.city || "", u.country || "", String(u.bd || "").slice(0, 10), u.grp || "", u.created || "", u.role || "", sex(u.first_name)]));
+    const R = (await pg.query(`SELECT r.user_id::text AS u, COUNT(*)::int AS n, COUNT(DISTINCT COALESCE(r.date, r.created_at::date))::int AS d, MIN(COALESCE(r.date, r.created_at::date))::text AS f, MAX(COALESCE(r.date, r.created_at::date))::text AS l, COUNT(DISTINCT to_char(COALESCE(r.date, r.created_at::date), 'YYYY-MM'))::int AS m FROM records r WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL GROUP BY 1`)).rows;
+    await insJson("ai_nagrania", 6, R.map((r) => [r.u, r.n, r.d, r.f, r.l, r.m]));
+    try {
+      const Dn = (await pg.query(`SELECT r.user_id::text AS u, COALESCE(r.date, r.created_at::date)::text AS d, COUNT(*)::int AS n FROM records r WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL GROUP BY 1, 2`)).rows;
+      await insJson("ai_nagrania_dzien", 3, Dn.map((r) => [r.u, r.d, r.n]));
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS ai_nagrania_dzien_ix ON ai_nagrania_dzien (kursant_id, data)").run();
+    } catch (e) {
+      console.log("ai_nagrania_dzien", e && e.message);
+      await aiqNote(env, "ai_nagrania_dzien", "b\u0142\u0105d: " + (e && e.message));
+    }
+    try {
+      const K = (await pg.query(`SELECT r.user_id::text AS u, to_char(COALESCE(r.date, r.created_at::date), 'YYYY-MM') AS m, COALESCE(t.name, rc.id::text, '') AS k, COUNT(*)::int AS n FROM records r LEFT JOIN record_categories rc ON rc.id = r.record_category_id LEFT JOIN record_category_translations t ON t.record_category_id = rc.id AND t.locale = 'pl' WHERE r.deleted_at IS NULL AND r.record_file IS NOT NULL GROUP BY 1, 2, 3`)).rows;
+      await insJson("ai_nagrania_kat", 4, K.map((r) => [r.u, r.m, r.k, r.n]));
+    } catch (e) {
+      console.log("ai_nagrania_kat", e && e.message);
+      await aiqNote(env, "ai_nagrania_kat", "b\u0142\u0105d: " + (e && e.message));
+    }
+    try {
+      const feel = {};
+      try {
+        for (const f of (await pg.query(`SELECT t.id::text AS id, to_jsonb(t) AS j FROM talk_feelings t`)).rows) {
+          const j = f.j || {};
+          feel[f.id] = j.name_pl || j.name || j.title || j.label || "";
+        }
+      } catch (e) {
+      }
+      for (const f of (await pg.query(`SELECT talk_feeling_id::text AS id, name FROM talk_feeling_translations WHERE locale = 'pl'`)).rows) if (f.name) feel[f.id] = f.name;
+      await insJson("ai_samopoczucia", 2, Object.keys(feel).map((k) => [k, feel[k]]));
+      const Dd = (await pg.query(`SELECT d.user_id::text AS u, to_char(d.date, 'YYYY-MM') AS m, (to_jsonb(d) ->> 'talk_feeling_id') AS f, COUNT(*)::int AS n FROM diaries d WHERE d.deleted_at IS NULL GROUP BY 1, 2, 3`)).rows;
+      try {
+        globalThis.__AIQ_NSDIA = (await pg.query(`SELECT d.user_id::text AS u, d.date::text AS d, to_jsonb(d) - 'id' - 'user_id' - 'created_at' - 'updated_at' - 'deleted_at' AS j FROM diaries d WHERE d.deleted_at IS NULL`)).rows.map((r) => ({ u: r.u, d: String(r.d).slice(0, 10), j: r.j }));
+        await aiqNote(env, "dziennik_ns", "wpis\xF3w: " + globalThis.__AIQ_NSDIA.length);
+      } catch (e) {
+        globalThis.__AIQ_NSDIA = [];
+        await aiqNote(env, "dziennik_ns", "b\u0142\u0105d: " + (e && e.message));
+      }
+      await insJson("ai_dzienniki", 4, Dd.map((r) => [r.u, r.m, r.f ? feel[r.f] || r.f : "", r.n]));
+    } catch (e) {
+      console.log("ai_dzienniki", e && e.message);
+      await aiqNote(env, "ai_dzienniki", "b\u0142\u0105d: " + (e && e.message));
+    }
+  } finally {
+    try {
+      await pg.end();
+    } catch (e) {
+    }
+  }
+  try {
+    const DD = {}, KEYS = {}, row = /* @__PURE__ */ __name((u, d) => DD[u + "|" + d] = DD[u + "|" + d] || { u, d, inne: {} }, "row");
+    const feel = {};
+    for (const f of (await env.DB.prepare("SELECT id, nazwa FROM ai_samopoczucia").all()).results || []) feel[f.id] = f.nazwa;
+    const fl = /* @__PURE__ */ __name((v) => {
+      if (v == null || v === "") return "";
+      try {
+        const a = Array.isArray(v) ? v : JSON.parse(v);
+        if (Array.isArray(a)) return a.map((x) => feel[String(x)] || String(x)).filter(Boolean).join(", ");
+      } catch (e) {
+      }
+      return feel[String(v)] || String(v);
+    }, "fl");
+    const num = /* @__PURE__ */ __name((v) => {
+      if (v == null || v === "" || typeof v === "object") return null;
+      if (typeof v === "boolean") return v ? 1 : 0;
+      if (/^(t|true|tak|yes)$/i.test(String(v))) return 1;
+      if (/^(f|false|nie|no)$/i.test(String(v))) return 0;
+      const n = Number(String(v).replace(",", "."));
+      return isNaN(n) ? null : n;
+    }, "num");
+    const arrTxt = /* @__PURE__ */ __name((v) => {
+      try {
+        const a = Array.isArray(v) ? v : /^\s*\[/.test(String(v)) ? JSON.parse(v) : null;
+        if (Array.isArray(a)) return a.map(String).join(", ");
+      } catch (e) {
+      }
+      return null;
+    }, "arrTxt");
+    const MAP = [
+      ["samopoczucie_w_rozmowach", /^talk_feeling(_id)?$/],
+      ["dlaczego_w_rozmowach", /talk_feelings?_substantiation/],
+      ["samopoczucie_dnia", /^(feeling|mood|samopoczucie)$/],
+      ["skad_samopoczucie", /feeling_context|mood_context/],
+      ["stara_mowa", /^old_speech_usage$/],
+      ["medytacje", /meditat|medytac/],
+      ["sen_godz", /sleep|sen\b|spanie/],
+      ["zmeczenie", /tired|fatigue|zmecz|zmęcz/],
+      ["motywacja", /motivat|motywac/],
+      ["aktywnosc", /activit|sport|exercise|aktywn|ruch/],
+      ["kawa", /coffee|kaw/],
+      ["alkohol", /alcohol|alkohol|beer|piwo|wine|wino/],
+      ["stres", /stress|stres/],
+      ["kotwice", /anchor|kotwic/],
+      ["wizualizacje", /visuali|wizualiz/],
+      ["utrata_kontroli", /control_lost|utrata_kontroli/],
+      ["spozniony", /^is_delayed$/],
+      ["komentarz_trenera", /^review_details$/]
+    ];
+    const SKIP = /^(id|user_id|ns_uid|created_at|updated_at|deleted_at|entry_date|date|u|d|is_correct|trainer_read_at|startup|custom_fields|reviewed_at|reviewer_id|updated_by_author_at)$/;
+    const TXT = /note|notes|content|comment|hard_situations|easy_situations|old_speech_usage_comment|opis|notatk/;
+    const absorb = /* @__PURE__ */ __name((o, obj) => {
+      if (!obj || typeof obj !== "object") return;
+      for (const [k, v] of Object.entries(obj)) {
+        if (v == null || v === "" || SKIP.test(k)) continue;
+        KEYS[k] = (KEYS[k] || 0) + 1;
+        if (TXT.test(k)) {
+          if (String(v).trim()) o.nt = (o.nt ? o.nt + " \xB7 " : "") + String(v).trim().slice(0, 300);
+          continue;
+        }
+        const m = MAP.find((x) => x[1].test(k));
+        if (!m) {
+          if (typeof v !== "object") o.inne[k] = String(v).slice(0, 60);
+          continue;
+        }
+        const c = m[0];
+        if (/^(samopoczucie_dnia|samopoczucie_w_rozmowach|skad_samopoczucie)$/.test(c)) {
+          const t = fl(v);
+          if (t) o[c] = t;
+        } else if (c === "dlaczego_w_rozmowach" || c === "komentarz_trenera") o[c] = String(v).slice(0, 300);
+        else {
+          const at2 = arrTxt(v);
+          if (at2 != null) {
+            if (at2) o[c + "_t"] = at2.slice(0, 80);
+            continue;
+          }
+          const n = num(v);
+          if (n != null) o[c] = n;
+          else if (typeof v !== "object") o[c + "_t"] = String(v).slice(0, 60);
+        }
+      }
+    }, "absorb");
+    const cf = /* @__PURE__ */ __name((v) => {
+      if (!v) return null;
+      if (typeof v === "object") return v;
+      try {
+        return JSON.parse(v);
+      } catch (e) {
+        return null;
+      }
+    }, "cf");
+    for (const r of globalThis.__AIQ_NSDIA || []) {
+      const o = row(r.u, r.d);
+      absorb(o, r.j || {});
+      absorb(o, cf((r.j || {}).custom_fields));
+    }
+    const nsN = Object.keys(DD).length;
+    globalThis.__AIQ_NSDIA = null;
+    let apN = 0;
+    try {
+      for (let off = 0; off < 4e5; off += 4e3) {
+        const pg2 = (await env.DB.prepare("SELECT CAST(u.ns_legacy_id AS TEXT) AS ns_uid, substr(de.entry_date, 1, 10) AS d_, de.* FROM diary_entries de JOIN users u ON u.id = de.user_id WHERE u.ns_legacy_id IS NOT NULL ORDER BY de.rowid LIMIT 4000 OFFSET " + off).all()).results || [];
+        for (const e of pg2) {
+          const o = row(e.ns_uid, e.d_);
+          delete e.d_;
+          absorb(o, e);
+          absorb(o, cf(e.custom_fields));
+          apN++;
+        }
+        if (pg2.length < 4e3) break;
+      }
+    } catch (e) {
+      await aiqNote(env, "dziennik_aplikacji", "b\u0142\u0105d: " + (e && e.message));
+    }
+    const val = /* @__PURE__ */ __name((o, c) => o[c] != null ? o[c] : o[c + "_t"] != null ? o[c + "_t"] : null, "val");
+    await insJson("ai_dziennik", 22, Object.values(DD).map((o) => [o.u, o.d, o.samopoczucie_dnia || "", o.skad_samopoczucie || "", o.samopoczucie_w_rozmowach || "", o.dlaczego_w_rozmowach || "", val(o, "stara_mowa"), val(o, "medytacje"), val(o, "sen_godz"), val(o, "zmeczenie"), val(o, "motywacja"), val(o, "aktywnosc"), val(o, "kawa"), val(o, "alkohol"), val(o, "stres"), val(o, "kotwice"), val(o, "wizualizacje"), val(o, "utrata_kontroli"), val(o, "spozniony"), o.komentarz_trenera || "", Object.keys(o.inne).length ? JSON.stringify(o.inne).slice(0, 400) : "", o.nt || ""]));
+    await aiqNote(env, "dziennik", "dni: " + Object.keys(DD).length + " (z dziennika NS: " + nsN + ", wpis\xF3w dziennika aplikacji: " + apN + ")");
+    await aiqNote(env, "pola_dziennika", Object.entries(KEYS).sort((a, b) => b[1] - a[1]).slice(0, 45).map((x) => x[0] + " \xD7" + x[1]).join(", "));
+  } catch (e) {
+    console.log("ai_dziennik", e && e.message);
+    await aiqNote(env, "dziennik", "b\u0142\u0105d: " + (e && e.message));
+  }
+  try {
+    await env.DB.prepare(`CREATE TABLE ai_nagrania_odczucie AS SELECT CAST(u.ns_legacy_id AS TEXT) AS kursant_id, substr(r.created_at, 1, 7) AS miesiac, CAST(r.emotion AS TEXT) AS odczucie, COUNT(*) AS liczba FROM recordings r JOIN users u ON u.id = r.user_id WHERE r.emotion IS NOT NULL AND u.ns_legacy_id IS NOT NULL GROUP BY 1, 2, 3`).run();
+    await env.DB.prepare(`INSERT INTO ai_nagrania_odczucie SELECT sid, strftime('%Y-%m', at, 'unixepoch'), json_extract(meta, '$.emotion'), COUNT(*) FROM rec_desc WHERE json_extract(meta, '$.emotion') IS NOT NULL GROUP BY 1, 2, 3`).run();
+  } catch (e) {
+    console.log("ai_nagrania_odczucie", e && e.message);
+    await aiqNote(env, "ai_nagrania_odczucie", "b\u0142\u0105d: " + (e && e.message));
+    try {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_nagrania_odczucie (kursant_id TEXT, miesiac TEXT, odczucie TEXT, liczba INTEGER)").run();
+    } catch (e2) {
+    }
+  }
+  const st = await courseStats(env, {});
+  const C = (st.courseList || []).filter((c) => !c.hidden && c.uid).map((c) => {
+    const D = (c.m_dates && c.m_dates.length ? c.m_dates : c.dates) || [];
+    const sy = c.no === 1 || /podstaw|basic/i.test(String(c.kind || "")) ? "BASIC" : c.sessions ? "online" : String(c.sys || "");
+    return [String(c.uid), c.name || "", c.no || null, sy, c.kind || "", String(D[0] || c.cstart || "").slice(0, 10), String(D[D.length - 1] || c.cend || "").slice(0, 10), D.length || c.days || null, c.dates && c.dates.length && c.dates_src === "r\u0119cznie" ? "r\u0119cznie" : String(c.cdate_src || c.dates_src || "oszacowane"), String(c.start || "").slice(0, 10), c.price == null ? null : Number(c.price), c.currency || "", c.country || "", c.place || "", c.tid || "", c.age == null ? null : Number(c.age), c.sessions ? 1 : 0];
+  });
+  await insJson("ai_kursy", 17, C);
+  await env.DB.prepare("INSERT OR REPLACE INTO ai_meta (k, v) VALUES ('schema_v', '6')").run();
+  await aiqNote(env, "kopia", "gotowa " + (/* @__PURE__ */ new Date()).toISOString().slice(0, 16).replace("T", " ") + " UTC");
+  await env.DB.prepare("INSERT OR REPLACE INTO ai_meta (k, v) VALUES ('snap_at', ?)").bind(String(Date.now())).run();
+  return Date.now();
+}
+__name(aiqSnapshot, "aiqSnapshot");
+async function aiqSchema(env) {
+  if (globalThis.__AIQ_SCH && Date.now() - globalThis.__AIQ_SCH.at < 30 * 6e4) return globalThis.__AIQ_SCH.txt;
+  let txt = "";
+  for (const t of Object.keys(AIQ_TABLES)) {
+    let cols = [];
+    try {
+      cols = ((await env.DB.prepare("PRAGMA table_info(" + t + ")").all()).results || []).map((c) => c.name + " " + (c.type || "")).filter((c) => !AIQ_SECRET_COL.test(c.split(" ")[0]));
+    } catch (e) {
+    }
+    if (!cols.length) continue;
+    txt += "\n- " + t + " \u2014 " + AIQ_TABLES[t] + "\n  kolumny: " + cols.join(", ");
+    for (const c of AIQ_VALS[t] || []) {
+      try {
+        const V = (await env.DB.prepare(`SELECT ${c} AS v, COUNT(*) AS n FROM ${t} WHERE ${c} IS NOT NULL AND ${c} <> '' GROUP BY 1 ORDER BY 2 DESC LIMIT 60`).all()).results || [];
+        if (V.length) txt += "\n  warto\u015Bci " + c + ": " + V.map((x) => JSON.stringify(String(x.v).slice(0, 60)) + " (" + x.n + ")").join(", ");
+      } catch (e) {
+      }
+    }
+  }
+  globalThis.__AIQ_SCH = { at: Date.now(), txt };
+  return txt;
+}
+__name(aiqSchema, "aiqSchema");
+function aiqCheck(sql, allTables) {
+  let s = String(sql || "").trim().replace(/;+\s*$/, "");
+  if (!s) return { error: "puste zapytanie" };
+  if (/;/.test(s.replace(/'[^']*'/g, ""))) return { error: "tylko jedno zapytanie" };
+  if (!/^\s*(select|with)\b/i.test(s)) return { error: "dozwolone tylko SELECT" };
+  const bare = s.replace(/'[^']*'/g, "''");
+  if (/\b(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|reindex|truncate|grant|load_extension|readfile|writefile)\b/i.test(bare)) return { error: "zapytanie pr\xF3buje zmienia\u0107 dane \u2014 zablokowane" };
+  if (/sqlite_|_cf_/i.test(bare)) return { error: "tabela systemowa \u2014 zablokowane" };
+  for (const t of allTables) if (!AIQ_TABLES[t] && new RegExp("\\b" + t + "\\b", "i").test(bare)) return { error: "tabela \u201E" + t + "\u201D jest niedost\u0119pna dla zapyta\u0144" };
+  for (const m of bare.matchAll(/\b([a-z_][a-z0-9_]*)\b/gi)) if (AIQ_SECRET_COL.test(m[1]) && !/^(postal_code|zip_code|country_code|kod)$/i.test(m[1])) {
+    if (!/^(key)$/i.test(m[1])) return { error: "kolumna \u201E" + m[1] + "\u201D jest niedost\u0119pna" };
+  }
+  return { sql: s };
+}
+__name(aiqCheck, "aiqCheck");
+async function handleAiAsk(request, env, ctx) {
+  let b = {};
+  try {
+    b = await request.json();
+  } catch (e) {
+  }
+  const who = await contactAuth(env, b.ns_token, b.ns_email, b.ns_server);
+  if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+  if (who.forbidden || !who.admin) return json({ error: who.device ? "To urz\u0105dzenie czeka na zatwierdzenie (Zaufane urz\u0105dzenia)" : "Tylko admin" }, 403);
+  const q = String(b.q || "").trim().slice(0, 2e3);
+  if (!q && !b.sql) return json({ error: "Napisz pytanie" }, 400);
+  let snapAt = 0;
+  try {
+    snapAt = await aiqSnapshot(env, !!b.fresh);
+  } catch (e) {
+    return json({ error: "Nie uda\u0142o si\u0119 przygotowa\u0107 danych: " + (e && e.message) }, 500);
+  }
+  const allTables = ((await env.DB.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all()).results || []).map((r) => r.name);
+  const sch = await aiqSchema(env), today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const sys = `Jeste\u015B analitykiem danych szko\u0142y Nowa Mowa (kursy nowej mowy przy blokach mowy/j\u0105kaniu). Zamieniasz pytanie admina na JEDNO zapytanie SQLite (tylko SELECT / WITH) do poni\u017Cszych tabel. Dzisiaj jest ${today}.
+Zasady:
+- Daty s\u0105 tekstem 'YYYY-MM-DD' (por\xF3wnuj tekstowo, rok: substr(x,1,4), wiek: u\u017Cyj ai_kursy.wiek albo z data_urodzenia).
+- Kursant \u0142\u0105czy si\u0119: ai_kursy.kursant_id = ai_kursanci.id = ai_nagrania.kursant_id = call_days.ns_student_id = course_contract.uid; rezerwacje i dopytania \u0142\u0105cz po e-mailu (lower(course_reminders.to_email) = ai_kursanci.email).
+- \u201EKurs podstawowy\u201D = system 'BASIC'. Systemy up\u0142ynniania: U1, U1K, FIX, K1, K2, FULL, Refresh. Pomijaj anulowane rezerwacje (cancelled = 1) chyba, \u017Ce pytanie dotyczy anulowanych.
+- Kolumny wynikowe nazywaj po polsku (AS "Imi\u0119", AS "Data kursu" itd.), sensowna kolejno\u015B\u0107 (ORDER BY). Nie dodawaj LIMIT, chyba \u017Ce pytanie o \u201Etop N\u201D.
+- SQLite: COUNT(DISTINCT x) przyjmuje tylko JEDN\u0104 kolumn\u0119 (dla kilku u\u017Cyj COUNT(DISTINCT a || '|' || b)); r\xF3\u017Cnica dni: julianday(b) - julianday(a); miesi\u0105ce: (julianday(b) - julianday(a)) / 30.44. Do listy warto\u015Bci w jednej kom\xF3rce u\u017Cyj group_concat.
+- Warto\u015Bci tekstowe (kategorie nagra\u0144, systemy, samopoczucia, grupy, kraje) bierz DOK\u0141ADNIE z listy \u201Ewarto\u015Bci \u2026\u201D przy tabeli \u2014 por\xF3wnuj z dok\u0142adn\u0105 nazw\u0105 z listy (albo IN (...) dla kilku pasuj\u0105cych, np. wszystkie kategorie z \u201Ewyst\u0105pien\u201D w nazwie). Nie wymy\u015Blaj nazw. Uwaga: lower() w SQLite nie zmienia polskich wielkich liter (\u0141, \u015A, \u017B\u2026), wi\u0119c przy LIKE u\u017Cywaj fragmentu bez pierwszej litery, np. LIKE '%yst\u0105pien%'. Je\u015Bli \u017Cadna warto\u015B\u0107 nie pasuje do pytania \u2014 dopytaj, podaj\u0105c najbli\u017Csze nazwy z listy jako opcje.
+- SAMOPOCZUCIE s\u0105 TRZY r\xF3\u017Cne rzeczy \u2014 nigdy ich nie mieszaj, w raporcie dawaj osobne kolumny z jasnymi nazwami: (1) \u201ESamopoczucie dnia (dziennik)\u201D = ai_dziennik.samopoczucie_dnia, (2) \u201ESamopoczucie w rozmowach (dziennik NS)\u201D = ai_dzienniki.samopoczucie_w_rozmowach, (3) \u201EOdczucie przy nagraniu\u201D = ai_nagrania_odczucie.odczucie. Gdy pytanie m\xF3wi tylko \u201Esamopoczucie\u201D \u2014 dopytaj, kt\xF3r\u0105 (lub wszystkie trzy osobno). Rozk\u0142ad warto\u015Bci podawaj np. group_concat(wartosc || ' \xD7' || liczba, ', ').
+- \u201ENagrywa\u0142 min. N miesi\u0119cy\u201D = okres od pierwszego do ostatniego nagrania \u2265 N miesi\u0119cy (ai_nagrania), chyba \u017Ce pytanie m\xF3wi o liczbie miesi\u0119cy z nagraniami (miesiace_z_nagraniami).
+- NIGDY nie pytaj admina o nazwy tabel ani kolumn \u2014 admin ich nie zna, Ty masz pe\u0142n\u0105 list\u0119 powy\u017Cej. Dopytywa\u0107 mo\u017Cesz tylko o znaczenie pro\u015Bby (kt\xF3ry okres, kt\xF3re samopoczucie, jak grupowa\u0107).
+- Je\u015Bli czego\u015B w pytaniu NIE MA w tabelach albo pytanie ma kilka bardzo r\xF3\u017Cnych znacze\u0144 i \u017Ale wybrane da\u0142oby z\u0142y raport \u2014 NIE zgaduj, tylko dopytaj: {"ask": "kr\xF3tkie pytanie po polsku", "options": ["2\u20134 propozycje odpowiedzi"]}. Drobne niejasno\u015Bci rozstrzygaj sam i opisz w "explain".
+- Je\u015Bli niekt\xF3re \u017C\u0105dane dane s\u0105 niedost\u0119pne, a reszt\u0119 da si\u0119 zrobi\u0107 \u2014 zr\xF3b raport i napisz w "explain", czego brakuje.
+- Odpowiedz WY\u0141\u0104CZNIE obiektem JSON: {"sql": "...", "title": "kr\xF3tki tytu\u0142 raportu", "explain": "1\u20133 zdania po polsku: co dok\u0142adnie policzono, jakie filtry i za\u0142o\u017Cenia"} albo {"ask": "...", "options": [...]}
+Tabele:${sch}`;
+  let user = (b.ctx ? "Wcze\u015Bniej w rozmowie:\n" + String(b.ctx).slice(0, 3e3) + "\n\nTeraz: " : "") + q + (b.prev ? "\n\nPoprzednie zapytanie (do zmiany wg pro\u015Bby):\n" + String(b.prev).slice(0, 3e3) : "");
+  let plan = null, err = "", rows = null, cols = [], tries = 0;
+  if (b.sql) plan = { sql: String(b.sql), title: String(b.title || "Raport"), explain: String(b.explain || "") };
+  while (tries < 3) {
+    tries++;
+    if (!plan) {
+      let txt = "";
+      try {
+        txt = await txLlm(env, sys, user + (err ? "\n\nPoprzednia pr\xF3ba da\u0142a b\u0142\u0105d: " + err + "\nPopraw zapytanie." : ""), 1500);
+      } catch (e) {
+        return json({ error: "AI nie odpowiada: " + (e && e.message) }, 502);
+      }
+      const m = String(txt || "").match(/\{[\s\S]*\}/);
+      try {
+        plan = m ? JSON.parse(m[0]) : null;
+      } catch (e) {
+        plan = null;
+      }
+      if (plan && plan.ask && !plan.sql) {
+        try {
+          auditLog(env, ctx, request, who, "ai-ask", "", q.slice(0, 300) + " \u2192 dopytanie");
+        } catch (e) {
+        }
+        return json({ ok: true, ask: String(plan.ask).slice(0, 500), options: (Array.isArray(plan.options) ? plan.options : []).slice(0, 5).map((x) => String(x).slice(0, 160)) });
+      }
+      if (!plan || !plan.sql) {
+        err = "odpowied\u017A nie by\u0142a JSON z polem sql";
+        plan = null;
+        continue;
+      }
+    }
+    const ck = aiqCheck(plan.sql, allTables);
+    if (ck.error) {
+      err = ck.error;
+      if (b.sql) break;
+      plan = null;
+      continue;
+    }
+    try {
+      const res = await env.DB.prepare("SELECT * FROM (" + ck.sql + ") LIMIT 30001").all();
+      rows = res.results || [];
+      plan.sql = ck.sql;
+      err = "";
+      break;
+    } catch (e) {
+      err = String(e && e.message || e).slice(0, 300);
+      if (b.sql) break;
+      plan = null;
+    }
+  }
+  try {
+    auditLog(env, ctx, request, who, "ai-ask", "", (q || "(sql)").slice(0, 300) + (err ? " \u2717 " + err : " \u2192 " + (rows ? rows.length : 0) + " wierszy"));
+  } catch (e) {
+  }
+  if (err || !rows) return json({ ok: false, error: "Nie uda\u0142o si\u0119: " + (err || "brak wyniku"), sql: plan && plan.sql, title: plan && plan.title }, 200);
+  const cut = rows.length > 3e4;
+  if (cut) rows = rows.slice(0, 3e4);
+  cols = rows.length ? Object.keys(rows[0]) : [];
+  return json({ ok: true, title: plan.title || "Raport", explain: plan.explain || "", sql: plan.sql, cols, rows: rows.map((r) => cols.map((c) => r[c])), cut, snap_at: snapAt });
+}
+__name(handleAiAsk, "handleAiAsk");
 async function handleCallDaysList(request, env, url) {
   const who = await contactAuth(env, url.searchParams.get("ns_token"), url.searchParams.get("ns_email"), url.searchParams.get("ns_server"));
   if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
