@@ -6042,7 +6042,7 @@ var worker_default = {
         const r = await svList(env);
         return json(r, r.ok ? 200 : 400);
       }
-      if (url.pathname === "/surveys/status" || url.pathname === "/surveys/bulk-mail" || url.pathname === "/surveys/export-sheet" || url.pathname === "/surveys/hide" || url.pathname === "/surveys/merge" || url.pathname === "/surveys/expand" || url.pathname === "/surveys/test-delete" || url.pathname === "/surveys/form-cfg") {
+      if (url.pathname === "/surveys/status" || url.pathname === "/surveys/bulk-mail" || url.pathname === "/surveys/export-sheet" || url.pathname === "/surveys/hide" || url.pathname === "/surveys/merge" || url.pathname === "/surveys/expand" || url.pathname === "/surveys/test-delete" || url.pathname === "/surveys/form-cfg" || url.pathname === "/surveys/campaign-sent") {
         let body = {};
         try {
           body = await request.json();
@@ -6053,6 +6053,13 @@ var worker_default = {
         if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
         if (who.forbidden || !who.admin) return json({ error: "Tylko administrator" }, 403);
         if (url.pathname === "/surveys/status") return json(await svSetStatus(env, who, body));
+        if (url.pathname === "/surveys/campaign-sent") {
+          const c = String(body.campaign || "").replace(/[^a-z0-9_-]/gi, "").slice(0, 30);
+          if (!c) return json({ error: "Brak kampanii" }, 400);
+          await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
+          const r2 = (await env.DB.prepare("SELECT to_email AS e, MAX(created_at) AS at, MAX(sent_by) AS by FROM email_log WHERE subject LIKE ? GROUP BY to_email").bind("Kampania [" + c + "]:%").all()).results || [];
+          return json({ ok: true, sent: r2 });
+        }
         if (url.pathname === "/surveys/form-cfg") {
           const cfg = await svfCfg(env);
           if (body.save_names && body.name_forms && typeof body.name_forms === "object") {
@@ -6843,6 +6850,32 @@ var worker_default = {
           const o = await R2.get(k);
           if (!o) return json({ error: "Nie ma takiego pliku" }, 404);
           return new Response(o.body, { headers: { "Content-Type": o.httpMetadata && o.httpMetadata.contentType || "application/pdf", "Content-Disposition": 'inline; filename="' + k.split("/").pop() + '"', "Cache-Control": "private, max-age=600", "Access-Control-Allow-Origin": "*" } });
+        }
+        const BKE_ID = /* @__PURE__ */ __name((x) => /^(basic|u1|fix)(\.[a-z]{2})?$/.test(String(x || "")) ? String(x) : null, "BKE_ID");
+        if (url.pathname === "/materials/bk-edits" && request.method === "GET") {
+          const id = BKE_ID(url.searchParams.get("id"));
+          if (!id) return json({ error: "Z\u0142a ksi\u0105\u017Ceczka" }, 400);
+          const o = await R2.get("bkedits/" + id + ".json");
+          return json(o ? JSON.parse(await o.text()) : {});
+        }
+        if (url.pathname === "/materials/bk-edits" && request.method === "POST") {
+          if (!who.admin) return json({ error: "Tylko administrator zapisuje poprawki ksi\u0105\u017Ceczek" }, 403);
+          const id = BKE_ID(url.searchParams.get("id"));
+          if (!id) return json({ error: "Z\u0142a ksi\u0105\u017Ceczka" }, 400);
+          const txt = await request.text();
+          if (txt.length > 3 * 1024 * 1024) return json({ error: "Za du\u017Co poprawek (maks. 3 MB)" }, 400);
+          let E;
+          try {
+            E = JSON.parse(txt);
+          } catch (e) {
+            return json({ error: "Z\u0142y format" }, 400);
+          }
+          const old = await R2.get("bkedits/" + id + ".json");
+          if (old) await R2.put("bkedits/hist/" + id + "." + Date.now().toString(36) + ".json", await old.text(), { httpMetadata: { contentType: "application/json" } });
+          E.at = (/* @__PURE__ */ new Date()).toISOString();
+          E.by = who.email;
+          await R2.put("bkedits/" + id + ".json", JSON.stringify(E), { httpMetadata: { contentType: "application/json" } });
+          return json({ ok: true, at: E.at });
         }
         if (!who.admin) return json({ error: "Tylko administrator" }, 403);
         if (url.pathname === "/materials/book" && request.method === "POST") {
@@ -9104,6 +9137,69 @@ var worker_default = {
         }
       }
       if (url.pathname === "/admin/ai-ask" && request.method === "POST") return handleAiAsk(request, env, ctx);
+      if (url.pathname === "/ex/ai-exercise" && request.method === "POST") {
+        let b = {};
+        try {
+          b = await request.json();
+        } catch (e) {
+        }
+        const who = await contactAuth(env, b.ns_token, b.ns_email, b.ns_server);
+        if (!who) return json({ error: "Nieprawid\u0142owy lub wygas\u0142y token NS \u2014 zaloguj si\u0119 ponownie" }, 401);
+        if (who.forbidden) return json({ error: who.device ? "To urz\u0105dzenie czeka na zatwierdzenie (Zaufane urz\u0105dzenia)" : "Tylko trener" }, 403);
+        const lang = ["pl", "sk", "cs", "en"].includes(b.lang) ? b.lang : "pl", LN = { pl: "polskim", sk: "s\u0142owackim", cs: "czeskim", en: "angielskim" }[lang], n = Math.max(3, Math.min(30, parseInt(b.count, 10) || 10));
+        const spec = String(b.spec || "").slice(0, 400), theme = String(b.theme || "").slice(0, 200), punct = b.punct !== false, hyph = !!b.hyph;
+        const pm = spec.match(/(\d)\s*\+\s*(\d)(?:\s*\+\s*(\d))?/), pat = pm ? pm.slice(1).filter(Boolean).map(Number) : null;
+        const sylPL = /* @__PURE__ */ __name((w) => {
+          const x = String(w).toLowerCase().replace(/[^a-ząćęłńóśźżéáíúýôäěůřčšžďťňĺľŕ]/g, "").replace(/i(?=[aąeęoóuy])/g, "");
+          return (x.match(/[aąeęioóuy]/g) || []).length;
+        }, "sylPL");
+        const okPat = /* @__PURE__ */ __name((t) => {
+          if (!pat || lang !== "pl") return true;
+          const w = String(t).replace(/-/g, "").replace(/[?,!.…;:]/g, " ").trim().split(/\s+/).filter(Boolean);
+          const c = w.map(sylPL);
+          let k = 0, acc = 0;
+          for (const v of c) {
+            acc += v;
+            if (acc === pat[k]) {
+              k++;
+              acc = 0;
+            } else if (acc > pat[k]) return false;
+          }
+          return k === pat.length && acc === 0;
+        }, "okPat");
+        const sys = `Tworzysz \u0107wiczenia do ksi\u0105\u017Ceczki treningowej metody Nowa Mowa (nauka p\u0142ynnej mowy: zlepki wyraz\xF3w czytane na jednym wydechu, z melodi\u0105 zale\u017Cn\u0105 od znaku na ko\u0144cu). Odpowiadasz WY\u0141\u0104CZNIE JSON: {"title": "kr\xF3tki tytu\u0142 strony", "hint": "1 zdanie instrukcji dla kursanta", "items": ["...", "..."]}.
+Zasady: j\u0119zyk ${LN}; naturalne, codzienne, sensowne po\u0142\u0105czenia (np. przymiotnik + rzeczownik: "ma\u0142y domek", "du\u017Ca plama", "czerwony zegar"; albo kr\xF3tkie zwroty: "i o to chodzi"); ZAWSZE poprawna gramatyka: przymiotnik zgodny z rzeczownikiem w rodzaju i liczbie (ma\u0142y domek, ma\u0142a plama, ma\u0142e okno, bia\u0142e buty, zimna kawa, szybka p\u0142yta, czarne krzes\u0142o) \u2014 sprawd\u017A ka\u017Cdy element przed odpowiedzi\u0105; r\xF3\u017Cne s\u0142owa, nie powtarzaj tego samego rzeczownika ani przymiotnika; dok\u0142adnie trzymaj si\u0119 liczby wyraz\xF3w i sylab z zam\xF3wienia \u2014 policz sylaby ka\u017Cdego wyrazu; bez s\u0142\xF3w \u201Eterapia\u201D, \u201Eterapeuta\u201D; bez numeracji; bez powt\xF3rze\u0144; ${hyph ? 'ka\u017Cdy wyraz podziel na sylaby my\u015Blnikiem (np. "ma-\u0142y do-mek")' : "pisz zwyk\u0142e wyrazy, BEZ dzielenia na sylaby i bez my\u015Blnik\xF3w"}; ${punct ? "ka\u017Cdy element zako\u0144cz JEDNYM znakiem: ?  ,  !  albo  . \u2014 u\u017Cywaj wszystkich czterech na zmian\u0119, mniej wi\u0119cej po r\xF3wno, \u017Ceby intonacja si\u0119 zmienia\u0142a (pytanie \u2197, przecinek \u2197 zawieszenie, wykrzyknik i kropka \u2198); w instrukcji przypomnij, \u017Ce melodi\u0119 wyznacza znak na ko\u0144cu" : "bez znak\xF3w interpunkcyjnych na ko\u0144cu"}.`;
+        let pool = [], title = "", hint = "", last = "";
+        for (let i = 0; i < 3 && pool.length < n; i++) {
+          try {
+            const ask = Math.min(40, (n - pool.length) * (pat && lang === "pl" ? 2 : 1) + 3);
+            const txt = await txLlm(env, sys, "Zam\xF3wienie: " + spec + (theme ? "\nTemat / sytuacja: " + theme : "") + "\nLiczba element\xF3w: " + ask + (pool.length ? "\nNie powtarzaj: " + pool.join(" | ") : ""), 1800);
+            const m = String(txt).match(/\{[\s\S]*\}/), j = m ? JSON.parse(m[0]) : null;
+            if (!j || !Array.isArray(j.items)) continue;
+            title = title || String(j.title || "");
+            hint = hint || String(j.hint || "");
+            j.items.map((x) => String(x).replace(/^\s*\d+[.)]\s*/, "").trim()).filter(Boolean).forEach((x) => {
+              if (!hyph) x = x.replace(/(\p{L})-(\p{L})/gu, "$1$2");
+              const key = x.toLowerCase().replace(/[^\p{L} ]/gu, "");
+              if (okPat(x) && !pool.some((y) => y.toLowerCase().replace(/[^\p{L} ]/gu, "") === key)) pool.push(x);
+              else last = x;
+            });
+          } catch (e) {
+          }
+        }
+        if (!pool.length) return json({ error: "AI nie przygotowa\u0142o \u0107wicze\u0144 \u2014 spr\xF3buj jeszcze raz albo opisz pro\u015Bciej" }, 502);
+        pool = pool.slice(0, n);
+        if (punct) {
+          const S = ["?", ",", "!", "."], seq = [];
+          while (seq.length < pool.length) {
+            const r = S.slice().sort(() => Math.random() - 0.5);
+            if (seq.length && r[0] === seq[seq.length - 1]) r.push(r.shift());
+            seq.push(...r);
+          }
+          pool = pool.map((x, k) => x.replace(/[\s?,!.…;:]+$/u, "") + seq[k]);
+        }
+        return json({ ok: true, title: title.slice(0, 80) || spec.slice(0, 80), hint: hint.slice(0, 200), items: pool.map((x) => x.slice(0, 120)), short: pool.length < n ? n - pool.length : 0 });
+      }
       if (url.pathname === "/admin/course-suggest" && request.method === "POST") {
         let b = {};
         try {
@@ -24444,7 +24540,8 @@ async function svBulkMail(env, who, b) {
   if (list.some((it) => !it.subject)) return { ok: false, error: "Wpisz temat" };
   if (list.some((it) => !it.html.replace(/<[^>]*>/g, "").trim())) return { ok: false, error: "Wpisz tre\u015B\u0107" };
   if (list.some((it) => it.html.length > 3e6)) return { ok: false, error: "Wiadomo\u015B\u0107 jest za du\u017Ca" };
-  const logPrefix = b.kind === "why" ? "Pytanie o decyzj\u0119: " : b.kind === "why_reply" ? "Odpowied\u017A na pow\xF3d: " : b.kind === "reminder" ? "Przypomnienie: " : "Zbiorowa: ";
+  const camp = String(b.campaign || "").replace(/[^a-z0-9_-]/gi, "").slice(0, 30);
+  const logPrefix = b.kind === "campaign" && camp ? "Kampania [" + camp + "]: " : b.kind === "why" ? "Pytanie o decyzj\u0119: " : b.kind === "why_reply" ? "Odpowied\u017A na pow\xF3d: " : b.kind === "reminder" ? "Przypomnienie: " : "Zbiorowa: ";
   const to = list.map((it) => it.to), subject = list[0].subject, html = list[0].html;
   await ensureGoogleTables(env);
   const account = await appSettingGet(env, "google_account") || "";
