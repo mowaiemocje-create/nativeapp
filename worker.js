@@ -6042,7 +6042,7 @@ var worker_default = {
         const r = await svList(env);
         return json(r, r.ok ? 200 : 400);
       }
-      if (url.pathname === "/surveys/status" || url.pathname === "/surveys/bulk-mail" || url.pathname === "/surveys/export-sheet" || url.pathname === "/surveys/hide" || url.pathname === "/surveys/merge" || url.pathname === "/surveys/expand" || url.pathname === "/surveys/test-delete" || url.pathname === "/surveys/form-cfg" || url.pathname === "/surveys/campaign-sent") {
+      if (url.pathname === "/surveys/status" || url.pathname === "/surveys/bulk-mail" || url.pathname === "/surveys/export-sheet" || url.pathname === "/surveys/hide" || url.pathname === "/surveys/merge" || url.pathname === "/surveys/expand" || url.pathname === "/surveys/test-delete" || url.pathname === "/surveys/form-cfg" || url.pathname === "/surveys/campaign-sent" || url.pathname === "/surveys/campaigns") {
         let body = {};
         try {
           body = await request.json();
@@ -6059,6 +6059,69 @@ var worker_default = {
           await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
           const r2 = (await env.DB.prepare("SELECT to_email AS e, MAX(created_at) AS at, MAX(sent_by) AS by FROM email_log WHERE subject LIKE ? GROUP BY to_email").bind("Kampania [" + c + "]:%").all()).results || [];
           return json({ ok: true, sent: r2 });
+        }
+        if (url.pathname === "/surveys/campaigns") {
+          const R2 = env.RECORDINGS, op = String(body.op || "list"), cid = String(body.id || "").replace(/[^a-z0-9_-]/gi, "").slice(0, 30);
+          const fname = /* @__PURE__ */ __name((n) => String(n || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").replace(/Ł/g, "L").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80), "fname");
+          const files = /* @__PURE__ */ __name(async (id) => ((await R2.list({ prefix: "campaigns/" + id + "/files/" })).objects || []).map((o) => ({ name: o.key.split("/").pop(), size: o.size, type: o.httpMetadata && o.httpMetadata.contentType || "" })), "files");
+          if (op === "list") {
+            const L = [];
+            for (const o of (await R2.list({ prefix: "campaigns/" })).objects || []) {
+              const m = o.key.match(/^campaigns\/([a-z0-9_-]+)\.json$/i);
+              if (!m) continue;
+              try {
+                const j = JSON.parse(await (await R2.get(o.key)).text());
+                L.push({ id: m[1], name: j.name || m[1], at: j.at || "", by: j.by || "" });
+              } catch (e) {
+              }
+            }
+            return json({ ok: true, campaigns: L.sort((a, b) => String(b.at).localeCompare(String(a.at))) });
+          }
+          if (!cid) return json({ error: "Brak kampanii" }, 400);
+          if (op === "get") {
+            const o = await R2.get("campaigns/" + cid + ".json");
+            return json({ ok: true, campaign: o ? JSON.parse(await o.text()) : null, files: await files(cid) });
+          }
+          if (op === "save") {
+            const d = body.data && typeof body.data === "object" ? body.data : {};
+            const txt = JSON.stringify(Object.assign({}, d, { name: String(body.name || d.name || cid).slice(0, 120), at: (/* @__PURE__ */ new Date()).toISOString(), by: who.email }));
+            if (txt.length > 5e5) return json({ error: "Za du\u017Ca tre\u015B\u0107 kampanii" }, 400);
+            await R2.put("campaigns/" + cid + ".json", txt, { httpMetadata: { contentType: "application/json" } });
+            return json({ ok: true, id: cid });
+          }
+          if (op === "delete") {
+            await R2.delete("campaigns/" + cid + ".json");
+            for (const f of await files(cid)) await R2.delete("campaigns/" + cid + "/files/" + f.name);
+            return json({ ok: true });
+          }
+          if (op === "file_put") {
+            const nm = fname(body.name);
+            if (!nm) return json({ error: "Z\u0142a nazwa pliku" }, 400);
+            let bin;
+            try {
+              bin = Uint8Array.from(atob(String(body.data || "").replace(/^data:[^,]*,/, "")), (c) => c.charCodeAt(0));
+            } catch (e) {
+              return json({ error: "Z\u0142y plik" }, 400);
+            }
+            if (bin.length > 10 * 1024 * 1024) return json({ error: "Plik wi\u0119kszy ni\u017C 10 MB" }, 400);
+            const tot = (await files(cid)).filter((f) => f.name !== nm).reduce((a, f) => a + f.size, 0);
+            if (tot + bin.length > 20 * 1024 * 1024) return json({ error: "Razem za\u0142\u0105czniki mog\u0105 mie\u0107 najwy\u017Cej 20 MB" }, 400);
+            await R2.put("campaigns/" + cid + "/files/" + nm, bin, { httpMetadata: { contentType: String(body.type || "application/octet-stream").slice(0, 100) } });
+            return json({ ok: true, name: nm, files: await files(cid) });
+          }
+          if (op === "file_get") {
+            const o = await R2.get("campaigns/" + cid + "/files/" + fname(body.name));
+            if (!o) return json({ error: "Brak pliku" }, 404);
+            const u8 = new Uint8Array(await o.arrayBuffer());
+            let bs = "";
+            for (let i = 0; i < u8.length; i += 32768) bs += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+            return json({ ok: true, type: o.httpMetadata && o.httpMetadata.contentType || "", data: btoa(bs) });
+          }
+          if (op === "file_del") {
+            await R2.delete("campaigns/" + cid + "/files/" + fname(body.name));
+            return json({ ok: true, files: await files(cid) });
+          }
+          return json({ error: "Nieznana operacja" }, 400);
         }
         if (url.pathname === "/surveys/form-cfg") {
           const cfg = await svfCfg(env);
@@ -20844,6 +20907,9 @@ function ofMime(o) {
     m += "--" + bRel + "\r\nContent-Type: " + im.type + '; name="obraz' + i + "." + ext + '"\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <' + im.cid + '>\r\nContent-Disposition: inline; filename="obraz' + i + "." + ext + '"\r\n\r\n' + wrap76(im.data) + "\r\n";
   });
   m += "--" + bRel + "--\r\n";
+  (Array.isArray(o.files) ? o.files : []).forEach((f) => {
+    m += "--" + bMix + "\r\nContent-Type: " + (f.type || "application/octet-stream") + '; name="' + mimeWord(f.name) + '"\r\nContent-Disposition: attachment; filename="' + mimeWord(f.name) + '"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + wrap76(f.data) + "\r\n";
+  });
   if (o.pdf) m += "--" + bMix + '\r\nContent-Type: application/pdf; name="' + mimeWord(o.filename || "umowa.pdf") + '"\r\nContent-Disposition: attachment; filename="' + mimeWord(o.filename || "umowa.pdf") + '"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + wrap76(o.pdf) + "\r\n";
   return m + "--" + bMix + "--";
 }
@@ -24547,6 +24613,21 @@ async function svBulkMail(env, who, b) {
   const account = await appSettingGet(env, "google_account") || "";
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ns_student_id TEXT, to_email TEXT, subject TEXT, sent_by TEXT, gmail_id TEXT, created_at INTEGER)").run();
   const sent = [], failed = [];
+  let cFiles = [];
+  if (b.kind === "campaign" && camp && b.attach) {
+    try {
+      for (const o of (await env.RECORDINGS.list({ prefix: "campaigns/" + camp + "/files/" })).objects || []) {
+        const f = await env.RECORDINGS.get(o.key);
+        if (!f) continue;
+        const u8 = new Uint8Array(await f.arrayBuffer());
+        let bs = "";
+        for (let i = 0; i < u8.length; i += 32768) bs += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+        cFiles.push({ name: o.key.split("/").pop(), type: f.httpMetadata && f.httpMetadata.contentType || "application/octet-stream", data: btoa(bs) });
+      }
+    } catch (e) {
+      return { ok: false, error: "Nie wczyta\u0142em za\u0142\u0105cznik\xF3w kampanii: " + e.message };
+    }
+  }
   const rowKeys = {};
   (Array.isArray(b.items) ? b.items : []).forEach((x) => {
     if (x && x.to && x.row_key) rowKeys[String(x.to).trim().toLowerCase()] = String(x.row_key).slice(0, 300);
@@ -24558,7 +24639,18 @@ async function svBulkMail(env, who, b) {
       const L = await svReplyLinks(env, base, e, rowKeys[e] || "");
       it.html = it.html.split("__NM_KEEP__").join(L.keep).split("__NM_STOP__").join(L.stop).replace(/__NM_WHY_(\w+)__/g, (m, c) => L.why[c] || L.keep);
     }
-    const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: e, replyTo: who.email, subject: it.subject, html: it.html }));
+    let att = [];
+    if (cFiles.length) {
+      const used = /* @__PURE__ */ new Set();
+      it.html = it.html.replace(/\[obraz:\s*([^\]]+?)\s*\]/g, (m, n) => {
+        const f = cFiles.find((x) => x.name === n.trim() && /^image\//.test(x.type));
+        if (!f) return "";
+        used.add(f.name);
+        return '<img src="data:' + f.type + ";base64," + f.data + '" alt="" style="max-width:100%;height:auto;border-radius:6px">';
+      });
+      att = cFiles.filter((f) => !used.has(f.name));
+    }
+    const s = await ofGmailSend(env, ofMime({ from: account, fromName: "Nowa Mowa", to: e, replyTo: who.email, subject: it.subject, html: it.html, files: att }));
     if (s.ok) {
       sent.push(e);
       try {
