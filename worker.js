@@ -6077,6 +6077,55 @@ var worker_default = {
             }
             return json({ ok: true, campaigns: L.sort((a, b) => String(b.at).localeCompare(String(a.at))) });
           }
+          if (/^schools_/.test(op)) {
+            await env.DB.prepare("CREATE TABLE IF NOT EXISTS schools (rspo TEXT PRIMARY KEY, typ TEXT, grp TEXT, name TEXT, woj TEXT, powiat TEXT, city TEXT, email TEXT, publ TEXT, psych INTEGER, ped INTEGER, logo INTEGER, pupils INTEGER, country TEXT, at INTEGER)").run();
+            await env.DB.prepare("CREATE TABLE IF NOT EXISTS schools_optin (email TEXT PRIMARY KEY, row_key TEXT, spec_email TEXT, message TEXT, at INTEGER)").run();
+            try {
+              await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_schools_email ON schools(email)").run();
+            } catch (e) {
+            }
+            if (op === "schools_import") {
+              const R = Array.isArray(body.rows) ? body.rows.slice(0, 3e3) : [], at = Math.floor(Date.now() / 1e3), st = [], S = /* @__PURE__ */ __name((x, n) => String(x == null ? "" : x).slice(0, n), "S");
+              for (const r2 of R) {
+                const id = S(r2.rspo, 20).replace(/\D/g, ""), em = S(r2.email, 160).trim().toLowerCase();
+                if (!id) continue;
+                st.push(env.DB.prepare("INSERT INTO schools (rspo, typ, grp, name, woj, powiat, city, email, publ, psych, ped, logo, pupils, country, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rspo) DO UPDATE SET typ=excluded.typ, grp=excluded.grp, name=excluded.name, woj=excluded.woj, powiat=excluded.powiat, city=excluded.city, email=excluded.email, publ=excluded.publ, psych=excluded.psych, ped=excluded.ped, logo=excluded.logo, pupils=excluded.pupils, country=excluded.country, at=excluded.at").bind(id, S(r2.typ, 120), S(r2.grp, 20), S(r2.name, 300), S(r2.woj, 40), S(r2.powiat, 60), S(r2.city, 80), em, S(r2.publ, 60), r2.psych ? 1 : 0, r2.ped ? 1 : 0, r2.logo ? 1 : 0, Number(r2.pupils) || null, S(r2.country || "pl", 4), at));
+              }
+              for (let i = 0; i < st.length; i += 100) await env.DB.batch(st.slice(i, i + 100));
+              return json({ ok: true, saved: st.length });
+            }
+            if (op === "schools_stats") {
+              const g = (await env.DB.prepare("SELECT grp, woj, COUNT(*) AS n, COUNT(DISTINCT CASE WHEN email LIKE '%@%.%' THEN email END) AS ne FROM schools GROUP BY grp, woj").all()).results || [];
+              const o = await env.DB.prepare("SELECT COUNT(*) AS n, COUNT(spec_email) AS ns FROM schools_optin").first();
+              return json({ ok: true, groups: g, optin: o ? o.n : 0, optin_spec: o ? o.ns : 0 });
+            }
+            if (op === "schools_list") {
+              const W = Array.isArray(body.woj) ? body.woj.map(String).slice(0, 20) : [], G = Array.isArray(body.grp) ? body.grp.map(String).slice(0, 20) : [];
+              let q = "SELECT s.email, MIN(s.name) AS name, MIN(s.grp) AS grp, MIN(s.woj) AS woj, MIN(s.city) AS city, MIN(s.typ) AS typ, COUNT(*) AS n, MAX(o.at) AS optin FROM schools s LEFT JOIN schools_optin o ON o.email = s.email WHERE s.email LIKE '%@%.%'", a = [];
+              if (W.length) {
+                q += " AND s.woj IN (" + W.map(() => "?").join(",") + ")";
+                a.push(...W);
+              }
+              if (G.length) {
+                q += " AND s.grp IN (" + G.map(() => "?").join(",") + ")";
+                a.push(...G);
+              }
+              if (body.optin_only) q += " AND o.at IS NOT NULL";
+              q += " GROUP BY s.email LIMIT 60000";
+              const L = (await env.DB.prepare(q).bind(...a).all()).results || [];
+              const SP = body.with_spec ? ((await env.DB.prepare("SELECT o.spec_email AS email, MIN(s.name) AS name, MIN(s.woj) AS woj, MIN(s.city) AS city, o.at AS optin FROM schools_optin o LEFT JOIN schools s ON s.email = o.email WHERE o.spec_email IS NOT NULL GROUP BY o.spec_email").all()).results || []).map((x) => Object.assign(x, { grp: "specjalista", typ: "pedagog / psycholog (zg\u0142oszony przez szko\u0142\u0119)" })) : [];
+              return json({ ok: true, items: L.concat(SP) });
+            }
+            return json({ error: "Nieznana operacja" }, 400);
+          }
+          if (op === "legacy") {
+            let r2 = [];
+            try {
+              r2 = (await env.DB.prepare("SELECT id, name, LOWER(TRIM(email)) AS email, birth, consult, course, kind, city, place, ns_uid FROM legacy_leads WHERE email LIKE '%@%.%' AND COALESCE(merged, '0') NOT IN ('1', 'true')").all()).results || [];
+            } catch (e) {
+            }
+            return json({ ok: true, items: r2 });
+          }
           if (!cid) return json({ error: "Brak kampanii" }, 400);
           if (op === "get") {
             const o = await R2.get("campaigns/" + cid + ".json");
@@ -17663,7 +17712,7 @@ async function consCreate(env, b, who) {
   const c = { name, email, phone: String(b.phone || "").slice(0, 40), start_at: Math.floor(start / 1e3), minutes, mode, lang, note: String(b.note || "").slice(0, 1e3) };
   let evId = null, gerr = null;
   if (b.calendar !== false) {
-    const g = await consGcal(env, c, who);
+    const g = await Promise.race([consGcal(env, c, who), new Promise((r2) => setTimeout(() => r2({ id: null, error: "Google nie odpowiedzia\u0142 w 20 s \u2014 dodaj do kalendarza p\xF3\u017Aniej" }), 2e4))]);
     evId = g.id;
     gerr = g.error;
   }
@@ -21121,7 +21170,7 @@ async function svReplyLinks(env, base, email, key) {
   Object.keys(SV_WHY).forEach((c) => {
     why[c] = base + "/r?" + q + "&a=why_" + c;
   });
-  return { keep: base + "/r?" + q + "&a=keep", stop: base + "/r?" + q + "&a=stop", why };
+  return { keep: base + "/r?" + q + "&a=keep", stop: base + "/r?" + q + "&a=stop", optin: base + "/r?" + q + "&a=optin", why };
 }
 __name(svReplyLinks, "svReplyLinks");
 var SV_WHY = {
@@ -21146,7 +21195,7 @@ async function svReplyPage(request, env, url) {
   }
   const email = svUnB64u(p.e).toLowerCase(), key = svUnB64u(p.k);
   const whyC = (String(p.a || "").match(/^why_(\w+)$/) || [])[1], why = whyC && SV_WHY[whyC] ? whyC : null;
-  const act = why ? "why_" + why : p.a === "stop" ? "stop" : "keep";
+  const act = why ? "why_" + why : p.a === "stop" ? "stop" : p.a === "optin" ? "optin" : "keep";
   const page = /* @__PURE__ */ __name((title, body) => new Response(`<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nowa Mowa</title><style>body{margin:0;background:#f4f1ed;font-family:Arial,Helvetica,sans-serif;color:#2b2b2b}.w{max-width:560px;margin:0 auto;padding:16px}.h{background:#1E1E1E;color:#fff;padding:16px 20px;border-top:6px solid #F5A623;border-radius:10px 10px 0 0}.h b{color:#F5A623;font-size:12px;letter-spacing:2px}.c{background:#fff;padding:20px;border-radius:0 0 10px 10px;line-height:1.6}button{background:#E8820C;color:#fff;border:0;padding:12px 18px;border-radius:8px;font-size:15px;font-weight:bold;cursor:pointer}button.g{background:#8C7A5C}textarea,input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #E5DCCB;border-radius:8px;font-size:15px;margin:6px 0 12px;font-family:inherit}</style></head><body><div class="w"><div class="h"><b>SZKO\u0141A NOWEJ MOWY</b><div style="font-size:20px;font-weight:bold">\u{1F5E3} Nowa Mowa</div></div><div class="c"><h2 style="margin-top:0">${title}</h2>${body}</div></div></body></html>`, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }), "page");
   if (p.preview) return page("To kopia maila \u{1F4CB}", "<p>Klikn\u0105\u0142e\u015B przycisk w kopii, kt\xF3r\u0105 dosta\u0142e\u015B jako nadawca. U adresat\xF3w te przyciski zapisuj\u0105 ich odpowied\u017A i wysy\u0142aj\u0105 Ci powiadomienie \u2014 w kopii s\u0105 nieaktywne, \u017Ceby nie zapisa\u0107 odpowiedzi za kogo\u015B.</p>");
   if (!email || !/^[0-9a-f]{24}$/.test(String(p.s || "")) || p.s !== await svReplySig(env, email, key)) return page("Link jest nieaktualny", "<p>Nie uda\u0142o si\u0119 odczyta\u0107 odpowiedzi. Wystarczy odpisa\u0107 na maila \u2014 przeczytamy wiadomo\u015B\u0107.</p>");
@@ -21171,6 +21220,16 @@ async function svReplyPage(request, env, url) {
       }
     }
     return page(W[2], (/^(cena|dojazd|online|czas|obawa)$/.test(why) ? W[3] : "") + (why === "pozniej" ? "<p>Odezwiemy si\u0119 " + (z === 1 ? "za miesi\u0105c" : z === 12 ? "za rok" : z === 6 ? "za p\xF3\u0142 roku" : "za " + (z || 3) + " miesi\u0105ce") + ". Do tego czasu nie b\u0119dziemy przypomina\u0107.</p>" : "") + "<p><b>Trener dosta\u0142 Twoj\u0105 odpowied\u017A.</b> Dzi\u0119kujemy!</p>");
+  }
+  if (act === "optin") {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS schools_optin (email TEXT PRIMARY KEY, row_key TEXT, spec_email TEXT, message TEXT, at INTEGER)").run();
+    if (request.method === "GET") {
+      await env.DB.prepare("INSERT INTO schools_optin (email, row_key, at) VALUES (?, ?, ?) ON CONFLICT(email) DO UPDATE SET at = excluded.at").bind(email, key, Math.floor(Date.now() / 1e3)).run();
+      return page("Dzi\u0119kujemy! \u{1F64F}", `<p>Adres <b>${ofEsc(email)}</b> b\u0119dzie otrzymywa\u0142 bezp\u0142atne materia\u0142y edukacyjne Fundacji Nowa Mowa dla nauczycieli, pedagog\xF3w i psycholog\xF3w. Z ka\u017Cdej wiadomo\u015Bci mo\u017Cna si\u0119 wypisa\u0107 jednym klikni\u0119ciem.</p><form method="post">${hidden}<label>Adres e-mail pedagoga lub psychologa szkolnego, kt\xF3ry chce otrzymywa\u0107 materia\u0142y bezpo\u015Brednio (opcjonalnie, za jego zgod\u0105):</label><input name="t" type="email" placeholder="np. pedagog@szkola.pl"><label>Uwagi dla Fundacji (opcjonalnie):</label><textarea name="m" rows="3"></textarea><button type="submit">Wy\u015Blij</button></form>`);
+    }
+    const spec = String(p.t || "").trim().toLowerCase().slice(0, 160), okS = /^[^\s@,;<>]+@[^\s@,;<>]+\.[a-z]{2,}$/i.test(spec) ? spec : "";
+    await env.DB.prepare("INSERT INTO schools_optin (email, row_key, spec_email, message, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET spec_email = COALESCE(excluded.spec_email, schools_optin.spec_email), message = excluded.message, at = excluded.at").bind(email, key, okS || null, String(p.m || "").slice(0, 2e3), Math.floor(Date.now() / 1e3)).run();
+    return page("Dzi\u0119kujemy! \u{1F64F}", "<p>Zapisali\u015Bmy." + (okS ? " Materia\u0142y trafi\u0105 te\u017C na adres <b>" + ofEsc(okS) + "</b>." : "") + " Razem mo\u017Cemy sprawi\u0107, \u017Ce uczniowie z trudno\u015Bciami mowy nie b\u0119d\u0105 w szkole wykluczani.</p>");
   }
   if (request.method === "GET") {
     return act === "stop" ? page("Nie chcesz kolejnych wiadomo\u015Bci?", `<p>Po potwierdzeniu nie wy\u015Blemy ju\u017C przypomnie\u0144 ani wiadomo\u015Bci zbiorowych na adres <b>${ofEsc(email)}</b>.</p><form method="post">${hidden}<label>Je\u015Bli chcesz, napisz dlaczego (opcjonalnie):</label><textarea name="m" rows="3"></textarea><button class="g" type="submit">Potwierdzam \u2014 nie chc\u0119 wiadomo\u015Bci</button></form>`) : page("Super \u2014 zosta\u0144my w kontakcie! \u{1F642}", `<p>Trener odezwie si\u0119 do Ciebie. Mo\u017Cesz dopisa\u0107, kiedy najlepiej zadzwoni\u0107 albo o co chcesz zapyta\u0107:</p><form method="post">${hidden}<label>Telefon (opcjonalnie)</label><input name="t" inputmode="tel"><label>Wiadomo\u015B\u0107 dla trenera (opcjonalnie)</label><textarea name="m" rows="4"></textarea><button type="submit">\u2705 Chc\u0119 by\u0107 w kontakcie z trenerem</button></form>`);
@@ -24635,9 +24694,9 @@ async function svBulkMail(env, who, b) {
   const base = new URL(String(b._base || "https://newspeech-backend.mowaiemocje.workers.dev")).origin;
   for (const it of list) {
     const e = it.to;
-    if (/__NM_KEEP__|__NM_STOP__|__NM_WHY_/.test(it.html)) {
+    if (/__NM_KEEP__|__NM_STOP__|__NM_WHY_|__NM_OPTIN__/.test(it.html)) {
       const L = await svReplyLinks(env, base, e, rowKeys[e] || "");
-      it.html = it.html.split("__NM_KEEP__").join(L.keep).split("__NM_STOP__").join(L.stop).replace(/__NM_WHY_(\w+)__/g, (m, c) => L.why[c] || L.keep);
+      it.html = it.html.split("__NM_KEEP__").join(L.keep).split("__NM_STOP__").join(L.stop).split("__NM_OPTIN__").join(L.optin).replace(/__NM_WHY_(\w+)__/g, (m, c) => L.why[c] || L.keep);
     }
     let att = [];
     if (cFiles.length) {
@@ -27440,7 +27499,7 @@ async function ensureContactCalls(env) {
   }
   if (!globalThis.__CC_DIR) {
     globalThis.__CC_DIR = 1;
-    for (const c of ["dir TEXT", "caller_name TEXT"]) {
+    for (const c of ["dir TEXT", "caller_name TEXT", "dur_s INTEGER"]) {
       try {
         await env.DB.prepare("ALTER TABLE contact_calls ADD COLUMN " + c).run();
       } catch (e) {
@@ -27497,7 +27556,7 @@ async function contactCallsGet(env, sid, from, to) {
   }
   const made = [], received = [];
   for (const r of rows) {
-    const it = { record_id: r.ns_record_id, date: r.rec_date, caller_id: r.caller_id, caller_name: names[r.caller_id] || r.caller_name || null, dir: r.dir || null, callee_id: r.callee_id, callee_name: r.callee_name, list_id: r.list_id };
+    const it = { record_id: r.ns_record_id, date: r.rec_date, caller_id: r.caller_id, caller_name: names[r.caller_id] || r.caller_name || null, dir: r.dir || null, callee_id: r.callee_id, callee_name: r.callee_name, list_id: r.list_id, dur_s: r.dur_s || null };
     if (String(r.caller_id) === String(sid)) made.push(it);
     else received.push(it);
   }
@@ -27722,8 +27781,10 @@ async function contactCallTrainerSet(env, b) {
       ON CONFLICT(ns_record_id) DO UPDATE SET caller_id = excluded.caller_id, callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id, dir = 'in', caller_name = excluded.caller_name`).bind(rid, calleeId || ("x:" + calleeName).slice(0, 64), String(ri.uid), calleeName || null, "in", day, Math.floor(Date.now() / 1e3), calleeName || null).run();
     return { ok: true };
   }
-  await env.DB.prepare(`INSERT INTO contact_calls (ns_record_id, caller_id, callee_id, callee_name, list_id, rec_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ns_record_id) DO UPDATE SET caller_id = excluded.caller_id, callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id, dir = NULL, caller_name = NULL`).bind(rid, String(ri.uid), calleeId || null, calleeName || null, b.list_id != null && b.list_id !== "" ? String(b.list_id) : null, day, Math.floor(Date.now() / 1e3)).run();
+  const talk = b.talk || b.list_id === "trainer_talk", dur = Math.max(0, Math.min(6 * 3600, parseInt(b.dur_s, 10) || 0)) || null;
+  if (talk && !calleeId) return { ok: false, error: "Wybierz kursanta z listy" };
+  await env.DB.prepare(`INSERT INTO contact_calls (ns_record_id, caller_id, callee_id, callee_name, list_id, rec_date, created_at, dur_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ns_record_id) DO UPDATE SET caller_id = excluded.caller_id, callee_id = excluded.callee_id, callee_name = excluded.callee_name, list_id = excluded.list_id, dir = NULL, caller_name = NULL, dur_s = excluded.dur_s`).bind(rid, String(ri.uid), calleeId || null, calleeName || null, talk ? "trainer_talk" : b.list_id != null && b.list_id !== "" ? String(b.list_id) : null, day, Math.floor(Date.now() / 1e3), talk ? dur : null).run();
   return { ok: true };
 }
 __name(contactCallTrainerSet, "contactCallTrainerSet");
@@ -28547,6 +28608,7 @@ async function contactCallsLookup(env, qs) {
     callee_id: r.callee_id,
     callee_name: r.callee_name,
     list_id: r.list_id,
+    dur_s: r.dur_s || null,
     path: files[String(r.ns_record_id)] || null,
     callee_trainer: !!(r.callee_id && staff[String(r.callee_id)]) || r.list_id === "trainer" || TRAINER_NAME_RE.test(String(r.callee_name || ""))
   })) };
